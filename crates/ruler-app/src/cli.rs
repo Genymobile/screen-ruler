@@ -332,6 +332,13 @@ mod tests {
     }
 
     #[test]
+    fn the_readme_states_the_real_default_sensitivity() {
+        // Formatted as `usage()` formats it.
+        let row = format!("| `--sensitivity N` | {} |", edges::DEFAULT_SENSITIVITY);
+        assert!(usage_section(README).contains(&row), "missing {row:?}");
+    }
+
+    #[test]
     fn the_help_text_names_every_bound_key() {
         let usage = usage();
         for key in KEYS {
