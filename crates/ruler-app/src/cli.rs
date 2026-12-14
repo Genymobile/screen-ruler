@@ -307,8 +307,9 @@ mod tests {
     /// The README, read at build time so that a drift fails `cargo test`.
     const README: &str = include_str!("../../../README.md");
 
-    /// The `## Usage` section of `readme`: the rest of the page, such as the
-    /// legacy Python notes, may name the same keys and must not satisfy a test.
+    /// The `## Usage` section of `readme`: a key named only elsewhere on the
+    /// page is not documented where users look for it, so it must not satisfy
+    /// a test.
     fn usage_section(readme: &str) -> &str {
         readme
             .split("\n## ")

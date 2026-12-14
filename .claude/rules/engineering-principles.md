@@ -37,8 +37,5 @@ What good code and documentation look like here. These apply to every role and e
   code. The one exception is the app entry point, `crates/ruler-app/src/main.rs`, which sets the
   Windows subsystem and attaches the console.
 - Settle design questions on what the user of the app experiences: no hang, no panic, no silently
-  wrong measurement, results always on screen. The Python app and earlier ports are evidence of
-  behaviour, never the reason for a choice.
-- The Python app (`ruler/`, `qml/`, `tests/`, `screen_ruler.py`, `screen_ruler.spec`,
-  `conftest.py`, `requirements*.txt`) is legacy and is retired in v0.2. Change it only when the
-  task says so.
+  wrong measurement, results always on screen. The retired Python app, in the git history, and earlier ports are
+  evidence of behaviour, never the reason for a choice.
