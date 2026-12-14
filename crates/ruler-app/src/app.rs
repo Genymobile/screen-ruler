@@ -1597,6 +1597,7 @@ impl DistanceMark {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::{names_key, KEYS};
 
     fn at(x: f32, y: f32) -> Point {
         Point { monitor: 0, x, y }
@@ -1872,6 +1873,21 @@ mod tests {
             !quick.iter().any(|l| l.contains("Ctrl+Shift+C")),
             "{quick:?}"
         );
+    }
+
+    #[test]
+    fn the_shortcut_help_names_every_bound_key() {
+        let help = Mode::ALL
+            .iter()
+            .flat_map(|&mode| [help_lines(mode, false), help_lines(mode, true)])
+            .flatten()
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for key in KEYS {
+            assert!(names_key(&help, key), "missing {key:?}:\n{help}");
+        }
+        assert!(help.contains(&format!("1–{MODE_COUNT}")), "{help}");
     }
 
     #[test]
