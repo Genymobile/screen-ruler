@@ -98,8 +98,10 @@ KEYS
     Wheel          Adjust the active mode's control
     Tab            Toggle session mode, where measurements stay on screen:
                    click or drag places one, Ctrl+C copies them all as
-                   Markdown, Ctrl+Z or Z undoes, Ctrl+Shift+Z redoes,
-                   Tab or Esc leaves it
+                   Markdown and quits, Ctrl+Shift+C copies a dragged
+                   region, or the clicked screen, as an image with its
+                   annotations and quits (Esc cancels), Ctrl+Z or Z undoes,
+                   Ctrl+Shift+Z redoes, Tab or Esc leaves it
     ? or H         Toggle the shortcut overlay
     Esc / Q        Quit; in session mode, Esc leaves the session first
 ",
@@ -107,6 +109,40 @@ KEYS
         last = MODE_COUNT,
         modes = modes_block(),
     )
+}
+
+/// Every key `App::key` binds, spelled as the README, `--help` and the in-app
+/// shortcut help all write it.
+///
+/// Those three lists are prose, so nothing ties them to the bindings or to
+/// each other; tests check that each one names every key here, each list read
+/// as a whole, not per mode or per row. The mode digits, 1 to `MODE_COUNT`,
+/// are not listed: each list writes them as a range, which is checked on its
+/// own. Test-only, because the bindings are matched in `App::key` rather than
+/// driven from this list.
+#[cfg(test)]
+pub const KEYS: &[&str] = &[
+    "Enter",
+    "Ctrl+C",
+    "Ctrl+Shift+C",
+    "Tab",
+    "?",
+    "H",
+    "Ctrl+Z",
+    "Z",
+    "Ctrl+Shift+Z",
+    "Esc",
+    "Q",
+];
+
+/// Whether `text` names `key` as a key of its own, not as part of a longer
+/// one: `Z` inside `Ctrl+Z`, or `Esc` inside `Escape`, does not count.
+#[cfg(test)]
+pub fn names_key(text: &str, key: &str) -> bool {
+    let joins = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '+');
+    text.match_indices(key).any(|(at, _)| {
+        !joins(text[..at].chars().next_back()) && !joins(text[at + key.len()..].chars().next())
+    })
 }
 
 /// Options that are switches and take no value.
@@ -248,9 +284,86 @@ mod tests {
     }
 
     #[test]
+    fn the_help_text_says_a_session_copy_quits() {
+        let usage = usage();
+        assert!(usage.contains("Markdown and quits"), "{usage}");
+    }
+
+    #[test]
+    fn the_help_text_names_the_image_export_key() {
+        // Read as one line: the sentence wraps in the KEYS block.
+        let usage = usage().split_whitespace().collect::<Vec<_>>().join(" ");
+        let line = "Ctrl+Shift+C copies a dragged region, or the clicked screen, \
+                    as an image with its annotations and quits (Esc cancels)";
+        assert!(usage.contains(line), "{usage}");
+    }
+
+    #[test]
     fn the_help_text_states_the_real_default_sensitivity() {
         let expected = format!("(default: {})", edges::DEFAULT_SENSITIVITY);
         assert!(usage().contains(&expected), "{}", usage());
+    }
+
+    /// The README, read at build time so that a drift fails `cargo test`.
+    const README: &str = include_str!("../../../README.md");
+
+    /// The `## Usage` section of `readme`: the rest of the page, such as the
+    /// legacy Python notes, may name the same keys and must not satisfy a test.
+    fn usage_section(readme: &str) -> &str {
+        readme
+            .split("\n## ")
+            // `lines` drops the line ending, `\n` or `\r\n`.
+            .find(|section| section.lines().next() == Some("Usage"))
+            .expect("the README has a Usage section")
+    }
+
+    #[test]
+    fn the_usage_section_is_found_in_a_crlf_checkout() {
+        // Git for Windows checks text out with CRLF line endings by default.
+        // Normalised first, so that the test means the same in such a checkout.
+        let lf = README.replace("\r\n", "\n");
+        let crlf = lf.replace('\n', "\r\n");
+        // Trimmed, because the split leaves the `\r` of the section's last
+        // line ending behind.
+        assert_eq!(
+            usage_section(&crlf).replace("\r\n", "\n").trim_end(),
+            usage_section(&lf).trim_end()
+        );
+    }
+
+    #[test]
+    fn the_readme_states_the_real_default_sensitivity() {
+        // Formatted as `usage()` formats it.
+        let row = format!("| `--sensitivity N` | {} |", edges::DEFAULT_SENSITIVITY);
+        assert!(usage_section(README).contains(&row), "missing {row:?}");
+    }
+
+    #[test]
+    fn the_help_text_names_every_bound_key() {
+        let usage = usage();
+        for key in KEYS {
+            assert!(names_key(&usage, key), "missing {key:?}:\n{usage}");
+        }
+    }
+
+    #[test]
+    fn the_readme_names_every_bound_key() {
+        let usage = usage_section(README);
+        for key in KEYS {
+            let key = format!("`{key}`");
+            assert!(usage.contains(&key), "missing {key}");
+        }
+        let digits = format!("`1`–`{MODE_COUNT}`");
+        assert!(usage.contains(&digits), "missing {digits}");
+    }
+
+    #[test]
+    fn a_key_counts_only_as_a_whole_key() {
+        assert!(names_key("Ctrl+Z or Z undoes", "Z"));
+        assert!(!names_key("Ctrl+Z undoes", "Z"));
+        assert!(!names_key("Escape", "Esc"));
+        assert!(names_key("? or H", "?"));
+        assert!(!names_key("", "Q"));
     }
 
     fn error(args: &[&str]) -> String {

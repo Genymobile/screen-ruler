@@ -26,7 +26,11 @@ What good code and documentation look like here. These apply to every role and e
 - Keys: the keys are listed in three places that must agree: the README, `--help` in
   `crates/ruler-app/src/cli.rs` and the in-app shortcut help (`help_lines` in
   `crates/ruler-app/src/app.rs`). Key names also appear in hints, confirm prompts and tooltips, in
-  Rust and in Slint. A key change searches the repository for the key name.
+  Rust and in Slint. A key change searches the repository for the key name. `cargo test` checks
+  that all three name every key in `KEYS` in `cli.rs`: `the_readme_names_every_bound_key`,
+  `the_help_text_names_every_bound_key` and `the_shortcut_help_names_every_bound_key`. Nothing
+  ties `KEYS` to `App::key`, so a key added, renamed or removed in `App::key` is changed in `KEYS`
+  too.
 - Platforms: Linux (Wayland on GNOME, KDE and wlroots; X11), Windows and macOS all build in CI and
   are meant to work. The README says what has been tested by hand. Platform code stays in its own
   backend (`crates/ruler-core/src/capture/`, `clipboard.rs`) behind `cfg`, never mixed into shared
