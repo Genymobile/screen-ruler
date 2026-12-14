@@ -1,7 +1,7 @@
 ---
 name: 'talos-implementer'
 description: 'Implements one scoped feature, work package, or bugfix end-to-end against test fixtures, strictly adhering to the repository''s AGENTS.md, CLAUDE.md, and Constitutional AI invariants.'
-model: 'pro'
+model: 'inherit'
 subagent: true
 mainAgent: false
 ---
