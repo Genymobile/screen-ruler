@@ -1,7 +1,7 @@
 ---
 name: 'talos-reviewer'
 description: 'Adversarial, independent reviewer. Evaluates code or PRs against Constitutional AI invariants, domain definition of done, and system integrity before integration.'
-model: 'pro'
+model: 'inherit'
 subagent: true
 mainAgent: false
 ---

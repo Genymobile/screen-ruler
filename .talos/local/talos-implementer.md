@@ -3,8 +3,7 @@ Screen Ruler conventions for the implementer (2026-11-04, Talos setup).
 - **This is a Rust and Slint repository.** The Desktop C++/Qt and Python commands above do not
   apply: there is no CMake, Qt or `jenkins/` here. The verification commands are those of
   `.claude/rules/working-rules.md`: `cargo fmt --check`,
-  `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace`. The pytest
-  suite under `tests/` covers the legacy Python app only; run it only when the diff touches it.
+  `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace`.
 - **Read first**, from disk, `.claude/rules/working-rules.md` and
   `.claude/rules/engineering-principles.md`. They are the definition of done of every work package:
   readability first, small diffs, tests in a `#[cfg(test)] mod tests` at the bottom of the file
