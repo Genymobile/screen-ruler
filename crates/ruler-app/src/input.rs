@@ -5,10 +5,9 @@ use std::time::{Duration, Instant};
 /// Logical px of scroll per wheel notch: what Slint's winit backend reports
 /// for one line of a mouse wheel.
 ///
-/// Slint has no notion of a notch (unlike Qt's 120 per `angleDelta` step),
-/// so this mirrors its winit backend, which turns a `LineDelta` into
-/// `lines * 60.` (`winitwindowadapter.rs` in i-slint-backend-winit 1.18).
-/// If that changes, so does the wheel's speed.
+/// Slint has no notion of a notch, so this mirrors its winit backend, which
+/// turns a `LineDelta` into `lines * 60.` (`winitwindowadapter.rs` in
+/// i-slint-backend-winit 1.18). If that changes, so does the wheel's speed.
 const NOTCH: f32 = 60.0;
 /// Most notches one scroll event may apply, so a flung touchpad does not
 /// slam a dial from one end to the other.

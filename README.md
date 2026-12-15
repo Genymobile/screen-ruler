@@ -4,7 +4,7 @@ A smart, edge-detection-based screen ruler for Linux, Windows and macOS.
 
 Move your mouse cursor over any UI element and instantly read the **width** and **height** of the space between the nearest edges — buttons, panels, windows, icons — with no clicking or dragging required.
 
-> **The Rust rewrite is in preview.** v0.1 has every measurement tool in quick mode: measure, copy, quit. Session mode (persistent annotations, undo/redo, Markdown and image export) is ported but not released yet: it ships in v0.2, or [build from source](#build-from-source) to use it now. Until it ships, the [Python version](#python-version) remains the full-featured option.
+> **screen-ruler is in preview.** v0.1 has every measurement tool in quick mode: measure, copy, quit. Session mode (persistent annotations, undo/redo, Markdown and image export) is ported but not released yet: it ships in v0.2, or [build from source](#build-from-source) to use it now.
 
 ## How it works
 
@@ -143,36 +143,6 @@ For manual setup on any platform, see [docs/manual-shortcut-setup.md](docs/manua
 - Session mode is not in a release yet: [build from source](#build-from-source) to use it.
 - Tested live on GNOME Wayland (mixed scales, several monitors) and Windows 11 (several monitors, one rotated). KDE, wlroots compositors (Sway, Hyprland), X11 and macOS haven't been tested yet.
 
-## Python version
-
-The original implementation (`screen_ruler.py`, `ruler/`, `qml/`) uses PyQt6 and OpenCV. It is the full-featured option until v0.2, which retires it.
-
-| Package | Minimum version |
-|---|---|
-| [PyQt6](https://pypi.org/project/PyQt6/) | 6.2 |
-| [NumPy](https://pypi.org/project/numpy/) | 1.21 |
-| [opencv-python-headless](https://pypi.org/project/opencv-python-headless/) | 4.5 |
-
-```bash
-pip install -r requirements.txt
-python screen_ruler.py [--threshold-low N] [--threshold-high N] [--debug-edge-overlay]
-```
-
-It has the same modes and controls, including session mode and the image export. In session mode its copies keep the app open, and its image export takes a dragged region only.
-
-To build a standalone ~100 MB executable with [PyInstaller](https://pyinstaller.org) and install it with a keyboard shortcut:
-
-```bash
-pip install -r requirements.txt -r requirements-build.txt
-pyinstaller screen_ruler.spec            # writes dist/screen-ruler
-./install-linux.sh -b dist/screen-ruler  # or install-macos.sh; on Windows: -Binary dist\screen-ruler.exe
-```
-
-**Troubleshooting**
-
-- *X11 overlay offset under top/side bars:* on some X11 window managers, frameless utility windows are constrained to the work area. The Python version uses `Qt.X11BypassWindowManagerHint` so the overlay matches the full virtual desktop, plus an application-level `Escape`/`Q` fallback, since bypass windows may have less predictable focus behaviour.
-- *`qt.qpa.theme.gnome: dbus reply error ... NoReply`:* Qt may print this at startup on some GNOME/X11 systems while probing theme services over DBus. It is usually harmless; if it repeats, check that `dbus-daemon` and `xdg-desktop-portal` are healthy.
-
 ## Contributing
 
 The Rust workspace is in `crates/`: `ruler-core` holds everything that doesn't depend on the UI toolkit (capture, edge detection, measurement, colour, clipboard, interaction state), and `ruler-app` is the Slint UI.
@@ -184,8 +154,6 @@ cargo fmt --check
 ```
 
 CI runs the same checks on Linux, Windows and macOS for every pull request. To run them locally before each push, enable the pre-push hook, as described in [.githooks/pre-push](.githooks/pre-push).
-
-For the Python version: `pip install -r requirements-dev.txt`, then `pytest tests/`.
 
 ## License
 

@@ -1,8 +1,8 @@
 //! Canny edge detection.
 //!
 //! Hand-rolled instead of binding OpenCV: the ruler needs one fixed pipeline
-//! (blur -> Sobel -> non-maximum suppression -> hysteresis), and dropping the
-//! dependency is what keeps this a single self-contained binary.
+//! (blur -> Sobel -> non-maximum suppression -> hysteresis), and not depending
+//! on OpenCV is what keeps this a single self-contained binary.
 
 use image::{GrayImage, RgbaImage};
 
@@ -10,9 +10,10 @@ use image::{GrayImage, RgbaImage};
 ///
 /// Matches the weights OpenCV's `COLOR_RGB2GRAY` uses. Deliberately not
 /// `image::imageops::grayscale`, which applies Rec. 709
-/// (0.2126/0.7152/0.0722): the Python implementation fed this straight into
-/// Canny with thresholds tuned against Rec. 601, so changing the basis would
-/// shift every gradient and silently detune edge detection.
+/// (0.2126/0.7152/0.0722): the thresholds the sensitivity dial gives are
+/// calibrated on Canny over Rec. 601 luma, so another basis would shift the
+/// gradients of coloured pixels against them. The app runs [`canny_color`];
+/// this luma path is the reference its tests check it against.
 pub fn to_gray(image: &RgbaImage) -> GrayImage {
     let mut out = GrayImage::new(image.width(), image.height());
     for (dst, src) in out.pixels_mut().zip(image.pixels()) {
@@ -27,33 +28,34 @@ pub fn to_gray(image: &RgbaImage) -> GrayImage {
 /// Sensitivity is a user-facing 0..100 dial mapped piecewise-linearly onto
 /// the Canny hysteresis thresholds, through three anchors.
 ///
-/// 0 to 85 is the original mapping, unchanged so the default still matches
-/// the Python app's tuned 16/54 and muscle memory for the slider holds; the
-/// knee values are where that straight line crossed 85. Above it, the dial
-/// now runs on to 2/8 instead of stopping at 5/25: low enough to catch a
-/// faint 1 px separator that the blur flattens (5/25 missed a full-width tab
-/// bar border), while on clean UI captures colour edges barely grow below it
-/// (under 0.3% more down to 1/2), so the top of the dial stays usable rather
-/// than turning to noise.
+/// From 0 to the knee at 85 the dial follows one straight line, from 80/220
+/// at 0 towards 5/25 at 100, which puts the default on the tuned 16/54. Above
+/// the knee it bends down to 2/8 rather than reaching 5/25: low enough to
+/// catch a faint 1 px separator that the blur flattens (5/25 misses a
+/// full-width tab bar border), while on clean UI captures colour edges barely
+/// grow below it (under 0.3% more down to 1/2), so the top of the dial stays
+/// usable rather than turning to noise.
 const LOW_AT_0: f32 = 80.0;
 const HIGH_AT_0: f32 = 220.0;
-/// Where the original line ended at 100; it is still used up to the knee.
+/// Where that straight line would end at 100; only its part up to the knee is
+/// used.
 const LOW_LINE_AT_100: f32 = 5.0;
 const HIGH_LINE_AT_100: f32 = 25.0;
 const KNEE: f32 = 85.0;
 const LOW_AT_100: f32 = 2.0;
 const HIGH_AT_100: f32 = 8.0;
 
-/// The original straight line, computed exactly as it always was.
-fn original_line(s: f32) -> (f32, f32) {
+/// The straight line the dial follows up to the knee.
+fn straight_line(s: f32) -> (f32, f32) {
     (
         LOW_LINE_AT_100 + (100.0 - s) * ((LOW_AT_0 - LOW_LINE_AT_100) / 100.0),
         HIGH_LINE_AT_100 + (100.0 - s) * ((HIGH_AT_0 - HIGH_LINE_AT_100) / 100.0),
     )
 }
 
-/// Default dial position, matching the Python defaults of
-/// `--threshold-low 16 --threshold-high 54`.
+/// Default dial position, the one that gives the tuned thresholds
+/// `--threshold-low 16 --threshold-high 54`: moving it changes the edges
+/// every user gets before touching the dial.
 pub const DEFAULT_SENSITIVITY: f32 = 85.0;
 
 /// A boolean edge mask in device pixels, `true` where an edge was detected.
@@ -174,9 +176,9 @@ impl EdgeMap {
 pub fn sensitivity_to_thresholds(sensitivity: f32) -> (u16, u16) {
     let s = sensitivity.clamp(0.0, 100.0);
     let (low, high) = if s <= KNEE {
-        original_line(s)
+        straight_line(s)
     } else {
-        let (low_at_knee, high_at_knee) = original_line(KNEE);
+        let (low_at_knee, high_at_knee) = straight_line(KNEE);
         let t = (s - KNEE) / (100.0 - KNEE);
         (
             lerp(low_at_knee, LOW_AT_100, t),
@@ -208,7 +210,7 @@ pub fn thresholds_to_sensitivity(low: u16, high: u16) -> f32 {
             KNEE + (100.0 - KNEE) * (at_knee - value) / (at_knee - at_100)
         }
     };
-    let (low_at_knee, high_at_knee) = original_line(KNEE);
+    let (low_at_knee, high_at_knee) = straight_line(KNEE);
     let from_low = invert(low as f32, LOW_AT_0, low_at_knee, LOW_AT_100);
     let from_high = invert(high as f32, HIGH_AT_0, high_at_knee, HIGH_AT_100);
     ((from_low + from_high) / 2.0).clamp(0.0, 100.0)
@@ -465,16 +467,16 @@ mod tests {
     }
 
     #[test]
-    fn the_dial_up_to_the_default_maps_as_it_always_did() {
-        // Only the top of the dial was extended: the original straight line
-        // from 80/220 at 0 to 5/25 at 100 still holds from 0 to 85.
+    fn the_dial_up_to_the_default_follows_the_straight_line_to_16_and_54() {
+        // Up to the knee the dial follows the straight line from 80/220 at 0
+        // to 5/25 at 100.
         for step in 0..=85 {
             let s = step as f32;
-            let old = (
+            let on_line = (
                 (5.0 + (100.0 - s) * 0.75).round() as u16,
                 (25.0 + (100.0 - s) * 1.95).round() as u16,
             );
-            assert_eq!(sensitivity_to_thresholds(s), old, "at {step}");
+            assert_eq!(sensitivity_to_thresholds(s), on_line, "at {step}");
         }
         assert_eq!(sensitivity_to_thresholds(DEFAULT_SENSITIVITY), (16, 54));
     }
@@ -504,8 +506,7 @@ mod tests {
     }
 
     #[test]
-    fn default_sensitivity_matches_legacy_cli_thresholds() {
-        // The Python implementation shipped --threshold-low 16 --threshold-high 54.
+    fn the_thresholds_16_and_54_map_back_near_the_default_sensitivity() {
         let recovered = thresholds_to_sensitivity(16, 54);
         assert!(
             (recovered - DEFAULT_SENSITIVITY).abs() < 1.0,

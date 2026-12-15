@@ -186,9 +186,9 @@ fn rgb_to_hsl(r: u8, g: u8, b: u8) -> (u16, u8, u8) {
 /// The RGBA pixel at `(x, y)`, or opaque black when out of bounds.
 ///
 /// The black sentinel is inherited from the reference branch's hand-rolled
-/// buffer. Whether out-of-range samples should instead clamp into the image
-/// as the Python does, or be rejected, is an open question, so the behaviour
-/// is preserved here rather than changed in passing.
+/// buffer. Whether out-of-range samples should instead clamp into the image,
+/// or be rejected, is an open question, so the behaviour is preserved here
+/// rather than changed in passing.
 fn pixel_or_black(image: &RgbaImage, x: u32, y: u32) -> [u8; 4] {
     image
         .get_pixel_checked(x, y)

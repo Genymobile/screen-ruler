@@ -52,8 +52,8 @@ pub const DELTA_BREAKDOWN_THRESHOLD: f32 = 8.0;
 /// A mode declares an ordered list of these. The panel shows all of them, and
 /// the wheel drives the first. Modes that snap need two — the snap radius and
 /// the sensitivity that decides whether there is an edge there to snap to — and
-/// an earlier one-dial-per-mode model could not say that, which left point
-/// distance snapping against an edge map it had no way to tune.
+/// with one dial per mode, point distance would snap against an edge map it had
+/// no way to tune.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Control {
     Sensitivity,
@@ -89,10 +89,9 @@ impl Control {
 ///
 /// One table, one source of truth. The enum, the `1`..`6` shortcut digits, the
 /// panel sliders, the wheel target and the snapping rule all come from it, so
-/// they cannot disagree. They previously did: the same mapping was written out
-/// as four separate `match` arms across three files, and two of them had
-/// drifted — shrink-to-fit offered a snap slider that never applied, and point
-/// distance snapped using a value the panel would not show.
+/// they cannot disagree. Written out as separate `match` arms across files, the
+/// same mapping drifts: a mode can offer a snap slider that never applies, or
+/// snap using a value the panel does not show.
 ///
 /// Only facts that genuinely vary per mode belong here. Whether a mode snaps is
 /// *not* one of them: it is exactly "does this mode offer the snap dial", so it
@@ -1300,7 +1299,7 @@ mod tests {
     }
 
     #[test]
-    fn size_and_distance_formatting_matches_the_previous_ui() {
+    fn sizes_print_as_whole_pixels_and_distances_to_at_most_one_decimal() {
         assert_eq!(format_size(120.0, 40.0), "120 × 40 px");
         assert_eq!(format_size(-120.4, 40.6), "120 × 41 px");
         assert_eq!(format_distance(10.0), "10 px");
