@@ -1032,7 +1032,7 @@ impl App {
                 if let (None, Some(map)) =
                     (&self.edge_images[monitor], &self.surfaces[monitor].edges)
                 {
-                    let image = analysis::edge_image(map);
+                    let image = analysis::edge_image(map, &self.surfaces[monitor].image);
                     window.set_edges(image.clone());
                     self.edge_images[monitor] = Some(image);
                 }

@@ -510,7 +510,8 @@ component SessionBorder inherits Rectangle {
 
 export component Overlay inherits Window {
     in property <image> backdrop;
-    // The edge map, white on transparent, and how visible it is (0 = off).
+    // The edge map, black or white ink on transparent, and how visible it
+    // is (0 = off).
     in property <image> edges;
     in property <float> edges-opacity;
 
