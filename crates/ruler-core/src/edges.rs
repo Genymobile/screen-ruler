@@ -17,12 +17,17 @@ use image::{GrayImage, RgbaImage};
 pub fn to_gray(image: &RgbaImage) -> GrayImage {
     let mut out = GrayImage::new(image.width(), image.height());
     for (dst, src) in out.pixels_mut().zip(image.pixels()) {
-        let [r, g, b, _] = src.0;
-        // Fixed-point 0.299 / 0.587 / 0.114 with rounding.
-        let luma = (r as u32 * 19595 + g as u32 * 38470 + b as u32 * 7471 + 32768) >> 16;
-        dst.0 = [luma as u8];
+        dst.0 = [luma(src.0)];
     }
     out
+}
+
+/// Rec. 601 luma of one `[r, g, b, a]` pixel, the alpha ignored: the basis
+/// [`to_gray`] uses, for a caller that needs the luma of single pixels without
+/// building a `GrayImage`.
+pub fn luma([r, g, b, _]: [u8; 4]) -> u8 {
+    // Fixed-point 0.299 / 0.587 / 0.114 with rounding.
+    ((r as u32 * 19595 + g as u32 * 38470 + b as u32 * 7471 + 32768) >> 16) as u8
 }
 
 /// Sensitivity is a user-facing 0..100 dial mapped piecewise-linearly onto
