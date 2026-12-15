@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
-# install-linux.sh — Install screen-ruler binary, desktop entry, and keyboard shortcut.
+# install-linux.sh — Install screen-ruler binary, desktop entry, icon, and keyboard shortcut.
 #
 # Usage:
 #   ./install-linux.sh [-d INSTALL_DIR] [-b BINARY]
 #
 # The binary is taken from next to this script (as in a release archive), else
 # from target/release/screen-ruler (after `cargo build --release`), or from -b.
+# The icon, screen-ruler.svg, is taken from next to this script, else from
+# crates/ruler-app/assets/.
 # It copies the binary into INSTALL_DIR (default: current directory), installs a
-# .desktop file, and registers a global Super+Shift+R shortcut for the detected
-# desktop environment (GNOME, KDE Plasma, Hyprland, Sway).
+# .desktop file and its icon, and registers a global Super+Shift+R shortcut for
+# the detected desktop environment (GNOME, KDE Plasma, Hyprland, Sway).
 
 set -euo pipefail
 
@@ -94,6 +96,31 @@ detect_de() {
 DE="$(detect_de)"
 echo "Detected desktop environment: $DE"
 
+# --- Install icon -----------------------------------------------------------
+
+ICON=""
+for candidate in "$SCRIPT_DIR/$APP_ID.svg" "$SCRIPT_DIR/crates/ruler-app/assets/$APP_ID.svg"; do
+    if [[ -f "$candidate" ]]; then ICON="$candidate"; break; fi
+done
+
+ICON_THEME_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor"
+ICON_DIR="$ICON_THEME_DIR/scalable/apps"
+# Without the icon, still install: a generic icon beats no launcher entry.
+DESKTOP_ICON="utilities-terminal"
+if [[ -z "$ICON" ]]; then
+    echo "Icon $APP_ID.svg not found next to this script; the desktop entry uses a generic icon."
+elif mkdir -p "$ICON_DIR" && cp "$ICON" "$ICON_DIR/$APP_ID.svg"; then
+    DESKTOP_ICON="$APP_ID"
+    echo "Installed icon → $ICON_DIR/$APP_ID.svg"
+
+    # A stale icon cache hides a new icon; refresh it only where one exists.
+    if [[ -f "$ICON_THEME_DIR/icon-theme.cache" ]] && command -v gtk-update-icon-cache &>/dev/null; then
+        gtk-update-icon-cache -q -t "$ICON_THEME_DIR" 2>/dev/null || true
+    fi
+else
+    echo "Could not install the icon into $ICON_DIR; the desktop entry uses a generic icon."
+fi
+
 # --- Install .desktop file --------------------------------------------------
 
 DESKTOP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
@@ -110,7 +137,7 @@ Type=Application
 Name=$APP_NAME
 Comment=Measure on-screen UI elements using edge detection
 Exec=$DESKTOP_EXEC
-Icon=utilities-terminal
+Icon=$DESKTOP_ICON
 Terminal=false
 Categories=Utility;
 Keywords=ruler;measure;pixel;screen;
