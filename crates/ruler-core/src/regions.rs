@@ -6,7 +6,8 @@
 
 use crate::edges::EdgeMap;
 
-/// 3x3 structuring element, matching the OpenCV `MORPH_CLOSE` this replaces.
+/// Radius of the square structuring element of the morphological closing, so
+/// a 3x3 kernel: what seals the one-pixel gaps in a border.
 const CLOSE_KERNEL_RADIUS: usize = 1;
 
 /// A region that covers essentially the whole screen is the desktop backdrop,
@@ -64,8 +65,8 @@ impl RegionMap {
             labels[seed] = label;
             stack.push(seed);
 
-            // Flood fill with 4-connectivity, mirroring the
-            // `connectedComponentsWithStats(..., connectivity=4)` this replaces.
+            // Flood fill with 4-connectivity, the labelling OpenCV's
+            // `connectedComponentsWithStats(..., connectivity=4)` defines.
             while let Some(idx) = stack.pop() {
                 let x = idx % w;
                 let y = idx / w;

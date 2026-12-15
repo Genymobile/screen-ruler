@@ -37,5 +37,5 @@ What good code and documentation look like here. These apply to every role and e
   code. The one exception is the app entry point, `crates/ruler-app/src/main.rs`, which sets the
   Windows subsystem and attaches the console.
 - Settle design questions on what the user of the app experiences: no hang, no panic, no silently
-  wrong measurement, results always on screen. The retired Python app, in the git history, and earlier ports are
-  evidence of behaviour, never the reason for a choice.
+  wrong measurement, results always on screen. Earlier implementations are evidence of behaviour,
+  never the reason for a choice.

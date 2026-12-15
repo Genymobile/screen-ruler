@@ -404,7 +404,7 @@ mod tests {
 
     #[test]
     fn explicit_thresholds_map_back_onto_the_slider() {
-        // The values the Python implementation shipped as defaults.
+        // The thresholds the default sensitivity gives.
         let options = run(&["--threshold-low", "16", "--threshold-high", "54"]);
         assert!(
             (options.sensitivity - edges::DEFAULT_SENSITIVITY).abs() < 1.0,
