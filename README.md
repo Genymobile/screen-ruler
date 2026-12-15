@@ -22,7 +22,7 @@ Download the archive for your platform from the [releases page](https://github.c
 | Windows x86_64 | `screen-ruler-<version>-windows-x86_64.zip` |
 | macOS | no binary yet: [build from source](#build-from-source) |
 
-Each archive contains the `screen-ruler` binary and an install script that copies it to a directory of your choice and sets up a [global keyboard shortcut](#global-keyboard-shortcut). The binary also runs as is, without installing.
+Each archive contains the `screen-ruler` binary and an install script that copies it to a directory of your choice and sets up a [global keyboard shortcut](#global-keyboard-shortcut). The Linux archive also holds the icon, `screen-ruler.svg`, for the desktop entry the script installs. The binary also runs as is, without installing.
 
 On Linux the only runtime dependency is fontconfig, which every desktop distribution ships. For copies to stay in the clipboard, also install wl-clipboard (Wayland) or xclip or xsel (X11). Without one, a copy can be lost, as soon as it is made or when screen-ruler quits, unless the desktop runs a clipboard manager. screen-ruler then prints a warning to stderr. xsel cannot copy images, so image copies on X11 need xclip.
 
@@ -110,7 +110,7 @@ Screen Ruler is designed to be ephemeral — capture, measure, quit. A global ke
 ./install-linux.sh -d ~/bin   # or specify a directory
 ```
 
-The script copies the binary, installs a `.desktop` entry, and automatically registers a **Super+Shift+R** shortcut for the detected desktop environment (GNOME, KDE Plasma, Hyprland, Sway).
+The script copies the binary, installs a `.desktop` entry with its icon, and automatically registers a **Super+Shift+R** shortcut for the detected desktop environment (GNOME, KDE Plasma, Hyprland, Sway).
 
 ### macOS
 

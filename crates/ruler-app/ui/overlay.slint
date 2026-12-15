@@ -606,6 +606,10 @@ export component Overlay inherits Window {
     callback focus-lost();
 
     no-frame: true;
+    // For Alt+Tab and the taskbar on X11 and Windows. Wayland ignores it and
+    // shows the icon of the desktop entry matched by the app id; macOS
+    // ignores it too.
+    icon: @image-url("../assets/screen-ruler.svg");
     forward-focus: keys;
 
     keys := FocusScope {

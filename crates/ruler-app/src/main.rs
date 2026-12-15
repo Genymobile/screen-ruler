@@ -85,6 +85,10 @@ fn run(options: &Options) -> Result<(), String> {
         .backend_name("winit".into())
         .select()
         .map_err(|e| format!("cannot start the winit backend: {e}"))?;
+    // The name of the desktop entry `install-linux.sh` writes: a Wayland
+    // compositor uses it to give the open overlay that entry's icon and name.
+    slint::set_xdg_app_id("screen-ruler")
+        .map_err(|e| format!("cannot set the application id: {e}"))?;
 
     // Capture before any window exists, so the overlays are not in the shot.
     let monitors =
