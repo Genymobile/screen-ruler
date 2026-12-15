@@ -23,8 +23,8 @@ pub fn to_gray(image: &RgbaImage) -> GrayImage {
 }
 
 /// Rec. 601 luma of one `[r, g, b, a]` pixel, the alpha ignored: the basis
-/// [`to_gray`] uses, for a caller that needs it at a few pixels rather than
-/// over a whole image.
+/// [`to_gray`] uses, for a caller that needs the luma of single pixels without
+/// building a `GrayImage`.
 pub fn luma([r, g, b, _]: [u8; 4]) -> u8 {
     // Fixed-point 0.299 / 0.587 / 0.114 with rounding.
     ((r as u32 * 19595 + g as u32 * 38470 + b as u32 * 7471 + 32768) >> 16) as u8
