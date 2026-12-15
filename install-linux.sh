@@ -16,6 +16,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 INSTALL_DIR="$PWD"
 BINARY=""
 APP_NAME="Screen Ruler"
+# Must equal the app id set in crates/ruler-app/src/main.rs, which ties the open window to $APP_ID.desktop.
 APP_ID="screen-ruler"
 SHORTCUT_DISPLAY="Super+Shift+R"
 
