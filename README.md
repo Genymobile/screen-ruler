@@ -109,7 +109,13 @@ Screen Ruler is designed to be ephemeral — capture, measure, quit. A global ke
 ./install-linux.sh -d ~/bin   # or specify a directory
 ```
 
-The script copies the binary, installs a `.desktop` entry with its icon, and automatically registers a **Super+Shift+R** shortcut for the detected desktop environment (GNOME, KDE Plasma, Hyprland, Sway).
+The script copies the binary, installs a `.desktop` entry with its icon, and automatically registers a **Super+Shift+R** shortcut for the detected desktop environment (GNOME, KDE Plasma, Hyprland, Sway). The `.desktop` entry starts Screen Ruler with `--delay 300`, so that the application list has finished closing when the screenshot is taken. On KDE Plasma the entry has no delay, because the shortcut starts that same entry; started from the application menu, the screenshot may show the menu closing. The shortcut has no delay on any desktop.
+
+On GNOME, the script also allows Screen Ruler, when started from the application list, to take screenshots without the permission prompt. GNOME shows that prompt only to the focused app, and Screen Ruler has no window before its screenshot, so without this, Screen Ruler started from the application list would quit at once. If the permission is already set to "no", the script keeps it. To withdraw the permission, set it to "no": Screen Ruler started from the application list then quits at once again.
+
+```sh
+gdbus call --session --dest org.freedesktop.impl.portal.PermissionStore --object-path /org/freedesktop/impl/portal/PermissionStore --method org.freedesktop.impl.portal.PermissionStore.SetPermission screenshot true screenshot screen-ruler "['no']"
+```
 
 ### macOS
 
