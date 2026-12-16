@@ -90,6 +90,12 @@ fn run(options: &Options) -> Result<(), String> {
     slint::set_xdg_app_id("screen-ruler")
         .map_err(|e| format!("cannot set the application id: {e}"))?;
 
+    // `--delay` lets what is moving on screen settle before the one screenshot
+    // the session measures: the closing animation of the launcher that started
+    // the app, or a menu the user opened to measure. Nothing is on screen yet,
+    // so a plain sleep is enough.
+    std::thread::sleep(options.delay);
+
     // Capture before any window exists, so the overlays are not in the shot.
     let monitors =
         capture::capture_all().map_err(|e| format!("{e}\n{}", capture::permission_hint()))?;

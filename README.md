@@ -40,7 +40,7 @@ On Linux, building also needs the fontconfig headers (`libfontconfig1-dev` on De
 ## Usage
 
 ```bash
-screen-ruler [--sensitivity N] [--threshold-low N --threshold-high N] [--debug-edge-overlay]
+screen-ruler [--sensitivity N] [--threshold-low N --threshold-high N] [--debug-edge-overlay] [--delay MS]
 ```
 
 | Option | Default | Description |
@@ -49,6 +49,7 @@ screen-ruler [--sensitivity N] [--threshold-low N --threshold-high N] [--debug-e
 | `--threshold-low N` | | Lower Canny threshold, 0–255. Overrides `--sensitivity` |
 | `--threshold-high N` | | Upper Canny threshold, 0–255. Overrides `--sensitivity` |
 | `--debug-edge-overlay` | off | Keep the detected edge map visible |
+| `--delay MS` | 0 | Wait MS milliseconds, 0–10000, before taking the screenshot, so that a closing launcher can finish, or a menu can be opened, first |
 | `-h`, `--help` / `-V`, `--version` | | Show the help / the version |
 
 **Modes** (press `1`–`6`, or use the controls panel)
@@ -108,7 +109,15 @@ Screen Ruler is designed to be ephemeral — capture, measure, quit. A global ke
 ./install-linux.sh -d ~/bin   # or specify a directory
 ```
 
-The script copies the binary, installs a `.desktop` entry with its icon, and automatically registers a **Super+Shift+R** shortcut for the detected desktop environment (GNOME, KDE Plasma, Hyprland, Sway).
+The script copies the binary, installs a `.desktop` entry with its icon, and automatically registers a **Super+Shift+R** shortcut for the detected desktop environment (GNOME, KDE Plasma, Hyprland, Sway). The `.desktop` entry starts Screen Ruler with `--delay 300`, so that the application list has finished closing when the screenshot is taken. On KDE Plasma the entry has no delay, because the shortcut starts that same entry; started from the application menu, the screenshot may show the menu closing. The shortcut has no delay on any desktop.
+
+On GNOME, the script also allows Screen Ruler, when started from the application list, to take screenshots without the permission prompt. GNOME shows that prompt only to the focused app, and Screen Ruler has no window before its screenshot, so without this, Screen Ruler started from the application list would quit at once. If the permission is already set to "no", the script keeps it. To withdraw the permission, set it to "no": Screen Ruler started from the application list then quits at once again.
+
+```sh
+gdbus call --session --dest org.freedesktop.impl.portal.PermissionStore --object-path /org/freedesktop/impl/portal/PermissionStore --method org.freedesktop.impl.portal.PermissionStore.SetPermission screenshot true screenshot screen-ruler "['no']"
+```
+
+To allow it by hand, for example for a desktop entry of your own, run the same command with `"['yes']"` in place of `"['no']"`, and with the entry's file name without `.desktop` in place of `screen-ruler`.
 
 ### macOS
 

@@ -1,11 +1,18 @@
 //! Command-line parsing.
 //!
 //! Hand-rolled rather than pulling in an argument-parsing crate: the interface
-//! is four flags, and every dependency avoided is one less thing to keep
+//! is a handful of options, and every dependency avoided is one less thing to keep
 //! building on three platforms.
+
+use std::time::Duration;
 
 use ruler_core::edges;
 use ruler_core::state::{Mode, MODE_COUNT};
+
+/// The longest `--delay`, in milliseconds. Ten seconds is ample to open a menu
+/// or let an animation end; a longer wait is more likely a typo, such as a
+/// value meant in seconds, than a need.
+pub const MAX_DELAY_MS: u64 = 10_000;
 
 /// Parsed command-line options.
 #[derive(Debug, PartialEq)]
@@ -19,6 +26,8 @@ pub struct Options {
     pub thresholds: Option<(u16, u16)>,
     /// Keep the edge map visible for alignment debugging.
     pub debug_edges: bool,
+    /// How long to wait before the screen is captured: zero, unless asked.
+    pub delay: Duration,
 }
 
 impl Default for Options {
@@ -27,6 +36,7 @@ impl Default for Options {
             sensitivity: edges::DEFAULT_SENSITIVITY,
             thresholds: None,
             debug_edges: false,
+            delay: Duration::ZERO,
         }
     }
 }
@@ -84,6 +94,9 @@ OPTIONS:
     --threshold-low N      Lower Canny threshold, 0-255. Overrides --sensitivity.
     --threshold-high N     Upper Canny threshold, 0-255. Overrides --sensitivity.
     --debug-edge-overlay   Keep the detected edge map visible.
+    --delay MS             Wait MS milliseconds, 0-{max_delay}, before taking the
+                           screenshot (default: 0), so that a closing launcher
+                           can finish, or a menu can be opened, first.
     -h, --help             Show this help.
     -V, --version          Show the version.
 
@@ -107,6 +120,7 @@ KEYS
 ",
         default = edges::DEFAULT_SENSITIVITY,
         last = MODE_COUNT,
+        max_delay = MAX_DELAY_MS,
         modes = modes_block(),
     )
 }
@@ -202,6 +216,23 @@ where
                 },
                 Err(e) => return Parsed::Error(e),
             },
+            "--delay" => {
+                let value = match take_value("--delay") {
+                    Ok(value) => value,
+                    Err(e) => return Parsed::Error(e),
+                };
+                // One message for every bad value: a negative, a fraction and
+                // a number too large to parse are all outside the same range.
+                match value.parse::<u64>() {
+                    Ok(ms) if ms <= MAX_DELAY_MS => options.delay = Duration::from_millis(ms),
+                    _ => {
+                        return Parsed::Error(format!(
+                            "--delay must be a whole number of milliseconds, \
+                             0-{MAX_DELAY_MS}, got '{value}'"
+                        ))
+                    }
+                }
+            }
             "--threshold-low" | "--threshold-high" => {
                 let value = match take_value(name) {
                     Ok(value) => value,
@@ -299,6 +330,12 @@ mod tests {
     }
 
     #[test]
+    fn the_help_text_states_the_real_maximum_delay() {
+        let expected = format!("--delay MS             Wait MS milliseconds, 0-{MAX_DELAY_MS},");
+        assert!(usage().contains(&expected), "{}", usage());
+    }
+
+    #[test]
     fn the_help_text_states_the_real_default_sensitivity() {
         let expected = format!("(default: {})", edges::DEFAULT_SENSITIVITY);
         assert!(usage().contains(&expected), "{}", usage());
@@ -337,6 +374,16 @@ mod tests {
         // Formatted as `usage()` formats it.
         let row = format!("| `--sensitivity N` | {} |", edges::DEFAULT_SENSITIVITY);
         assert!(usage_section(README).contains(&row), "missing {row:?}");
+    }
+
+    #[test]
+    fn the_readme_states_the_real_maximum_delay() {
+        let row = usage_section(README)
+            .lines()
+            .find(|line| line.starts_with("| `--delay MS` | 0 |"))
+            .expect("the README has a --delay row with its default");
+        let range = format!("0–{MAX_DELAY_MS}");
+        assert!(row.contains(&range), "missing {range:?} in {row:?}");
     }
 
     #[test]
@@ -395,6 +442,61 @@ mod tests {
     fn sensitivity_accepts_both_argument_forms() {
         assert_eq!(run(&["--sensitivity", "42"]).sensitivity, 42.0);
         assert_eq!(run(&["--sensitivity=42"]).sensitivity, 42.0);
+    }
+
+    #[test]
+    fn there_is_no_delay_by_default() {
+        assert_eq!(run(&[]).delay, Duration::ZERO);
+    }
+
+    #[test]
+    fn delay_accepts_both_argument_forms_in_milliseconds() {
+        assert_eq!(run(&["--delay", "300"]).delay, Duration::from_millis(300));
+        assert_eq!(run(&["--delay=300"]).delay, Duration::from_millis(300));
+    }
+
+    #[test]
+    fn delay_accepts_zero_and_the_maximum() {
+        for value in ["0".to_string(), MAX_DELAY_MS.to_string()] {
+            assert!(
+                matches!(parse(["--delay", &value]), Parsed::Run(_)),
+                "rejected {value}"
+            );
+        }
+    }
+
+    /// The message every rejected `--delay` value gets.
+    fn bad_delay(value: &str) -> String {
+        format!("--delay must be a whole number of milliseconds, 0-{MAX_DELAY_MS}, got '{value}'")
+    }
+
+    #[test]
+    fn a_delay_above_the_maximum_is_rejected() {
+        // The second is too large even to parse.
+        for value in [
+            (MAX_DELAY_MS + 1).to_string(),
+            "99999999999999999999".into(),
+        ] {
+            assert_eq!(error(&["--delay", &value]), bad_delay(&value));
+        }
+    }
+
+    #[test]
+    fn a_negative_delay_is_rejected() {
+        assert_eq!(error(&["--delay", "-5"]), bad_delay("-5"));
+        assert_eq!(error(&["--delay=-5"]), bad_delay("-5"));
+    }
+
+    #[test]
+    fn a_delay_that_is_not_a_whole_number_is_rejected() {
+        for value in ["abc", "1.5", ""] {
+            assert_eq!(error(&["--delay", value]), bad_delay(value));
+        }
+    }
+
+    #[test]
+    fn a_delay_without_a_value_is_rejected() {
+        assert!(error(&["--delay"]).contains("needs a value"));
     }
 
     #[test]

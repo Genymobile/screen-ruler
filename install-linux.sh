@@ -11,6 +11,9 @@
 # It copies the binary into INSTALL_DIR (default: current directory), installs a
 # .desktop file and its icon, and registers a global Super+Shift+R shortcut for
 # the detected desktop environment (GNOME, KDE Plasma, Hyprland, Sway).
+# On GNOME it also allows Screen Ruler, when started from the application list,
+# to take screenshots without the portal's permission prompt, which GNOME cannot
+# show to an app with no window (see "Allow screenshots on GNOME" below).
 
 set -euo pipefail
 
@@ -127,16 +130,36 @@ DESKTOP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 mkdir -p "$DESKTOP_DIR"
 DESKTOP_FILE="$DESKTOP_DIR/$APP_ID.desktop"
 
-# Escape the path per the Desktop Entry spec: backslashes first, then spaces.
+# Write the path as one Exec argument, per the Desktop Entry spec. It is always
+# quoted, which is simpler than deciding when it must be. Inside the quotes, \,
+# ", ` and $ take a backslash (\ first, so the others' backslashes are not
+# doubled), and % is doubled so it is not read as a field code. The Exec value
+# is then a key-file string, which doubles every backslash once more.
 DESKTOP_EXEC="${EXEC_PATH//\\/\\\\}"
-DESKTOP_EXEC="${DESKTOP_EXEC// /\\ }"
+DESKTOP_EXEC="${DESKTOP_EXEC//\"/\\\"}"
+DESKTOP_EXEC="${DESKTOP_EXEC//\`/\\\`}"
+DESKTOP_EXEC="${DESKTOP_EXEC//\$/\\\$}"
+DESKTOP_EXEC="${DESKTOP_EXEC//%/%%}"
+DESKTOP_EXEC="\"$DESKTOP_EXEC\""
+DESKTOP_EXEC="${DESKTOP_EXEC//\\/\\\\}"
+
+# Started from the application list, Screen Ruler waits this long before its
+# screenshot: otherwise the launcher's closing animation would be in it. Keyboard
+# shortcuts have no such animation and start it without a delay. Not on KDE
+# Plasma: its global shortcut starts this desktop entry itself, so a delay here
+# would slow the shortcut too.
+LAUNCHER_DELAY_MS=300
+DESKTOP_ENTRY_EXEC="$DESKTOP_EXEC --delay $LAUNCHER_DELAY_MS"
+if [[ "$DE" == kde ]]; then
+    DESKTOP_ENTRY_EXEC="$DESKTOP_EXEC"
+fi
 
 cat > "$DESKTOP_FILE" <<EOF
 [Desktop Entry]
 Type=Application
 Name=$APP_NAME
 Comment=Measure on-screen UI elements using edge detection
-Exec=$DESKTOP_EXEC
+Exec=$DESKTOP_ENTRY_EXEC
 Icon=$DESKTOP_ICON
 Terminal=false
 Categories=Utility;
@@ -144,11 +167,72 @@ Keywords=ruler;measure;pixel;screen;
 EOF
 
 echo "Installed desktop entry → $DESKTOP_FILE"
+# GLib looks for the program before it undoes the doubled %, and finds none.
+if [[ "$EXEC_PATH" == *%* ]]; then
+    echo "The install path contains '%': some desktops, GNOME among them, cannot read such an entry and will not list $APP_NAME. The keyboard shortcut is not affected."
+fi
 
 # Update the MIME-type database (not required for launcher visibility, but
 # harmless and expected by some desktop environments).
 if command -v update-desktop-database &>/dev/null; then
     update-desktop-database "$DESKTOP_DIR" 2>/dev/null || true
+fi
+
+# --- Allow screenshots on GNOME ---------------------------------------------
+
+# Started from the application list, Screen Ruler is known to the desktop portal
+# by its desktop entry, and the portal asks GNOME to show a permission prompt for
+# the screenshot. GNOME shows that prompt only for the focused app, and Screen
+# Ruler has no window before its first screenshot, so the prompt is refused and
+# Screen Ruler quits at once. Recording the permission here avoids the prompt.
+# Started from the keyboard shortcut or a terminal, Screen Ruler is not tied to
+# the desktop entry and GNOME allows the prompt, so those do not need it.
+PERMISSION_STORE="org.freedesktop.impl.portal.PermissionStore"
+PERMISSION_STORE_PATH="/org/freedesktop/impl/portal/PermissionStore"
+
+# Calls a method of the portal permission store: permission_store METHOD ARGS...
+permission_store() {
+    local method="$1"; shift
+    gdbus call --session --dest "$PERMISSION_STORE" --object-path "$PERMISSION_STORE_PATH" \
+        --method "$PERMISSION_STORE.$method" "$@"
+}
+
+# Prints the command that records "yes" by hand.
+print_allow_command() {
+    echo "To allow it later, run:"
+    echo "  gdbus call --session --dest $PERMISSION_STORE --object-path $PERMISSION_STORE_PATH --method $PERMISSION_STORE.SetPermission screenshot true screenshot $APP_ID \"['yes']\""
+}
+
+# Records "yes" unless an answer is already stored: a "no" is the user's choice
+# and is kept. Returns 1 only when the permission could not be recorded.
+allow_gnome_screenshot() {
+    if ! command -v gdbus &>/dev/null; then
+        echo "gdbus not found."
+        return 1
+    fi
+
+    # The table does not exist before its first answer: an error means "not set".
+    local stored
+    stored="$(permission_store GetPermission screenshot screenshot "$APP_ID" 2>/dev/null)" || stored=""
+    case "$stored" in
+        *"'no'"*)
+            echo "The screenshot permission for $APP_NAME is set to \"no\" and was left as is: launching it from the application list will fail until it is allowed."
+            print_allow_command
+            ;;
+        *"'yes'"*)
+            echo "$APP_NAME, when started from the application list, is already allowed to take screenshots without the GNOME permission prompt."
+            ;;
+        *)
+            permission_store SetPermission screenshot true screenshot "$APP_ID" "['yes']" >/dev/null || return 1
+            echo "Allowed $APP_NAME, when started from the application list, to take screenshots without the GNOME permission prompt."
+            ;;
+    esac
+}
+
+if [[ "$DE" == gnome ]] && ! allow_gnome_screenshot; then
+    echo "Could not allow $APP_NAME, when started from the application list, to take screenshots without the GNOME permission prompt."
+    echo "Launching it from the application list may fail; launching it with the keyboard shortcut is not affected."
+    print_allow_command
 fi
 
 # --- Shortcut helpers per DE ------------------------------------------------
@@ -222,17 +306,13 @@ install_kde_shortcut() {
     local group="$APP_ID.desktop"
     local binding="Meta+Shift+R"
 
-    # Write the shortcut entry.
+    # Write the shortcut entry. The global shortcut daemon reserves the name
+    # `_launch` for starting the desktop entry itself, with its main Exec, so
+    # the entry needs no desktop action for it.
     "$kwrite" --file "$config_file" --group "$group" \
         --key "_k_friendly_name" "$APP_NAME" || return 1
     "$kwrite" --file "$config_file" --group "$group" \
         --key "_launch" "${binding},none,Launch ${APP_NAME}" || return 1
-
-    # Also add an Actions line to the .desktop file so KDE can map it.
-    if ! grep -q "^Actions=" "$DESKTOP_FILE"; then
-        printf '\nActions=_launch;\n\n[Desktop Action _launch]\nName=Launch %s\nExec=%s\n' \
-            "$APP_NAME" "$DESKTOP_EXEC" >> "$DESKTOP_FILE" || return 1
-    fi
 
     # Rebuild KDE's system config cache.
     if   command -v kbuildsycoca6 &>/dev/null; then kbuildsycoca6 2>/dev/null || true
