@@ -40,7 +40,7 @@ On Linux, building also needs the fontconfig headers (`libfontconfig1-dev` on De
 ## Usage
 
 ```bash
-screen-ruler [--sensitivity N] [--threshold-low N --threshold-high N] [--debug-edge-overlay]
+screen-ruler [--sensitivity N] [--threshold-low N --threshold-high N] [--debug-edge-overlay] [--delay MS]
 ```
 
 | Option | Default | Description |
@@ -49,6 +49,7 @@ screen-ruler [--sensitivity N] [--threshold-low N --threshold-high N] [--debug-e
 | `--threshold-low N` | | Lower Canny threshold, 0–255. Overrides `--sensitivity` |
 | `--threshold-high N` | | Upper Canny threshold, 0–255. Overrides `--sensitivity` |
 | `--debug-edge-overlay` | off | Keep the detected edge map visible |
+| `--delay MS` | 0 | Wait MS milliseconds, 0–10000, before taking the screenshot, so that a closing launcher can finish, or a menu can be opened, first |
 | `-h`, `--help` / `-V`, `--version` | | Show the help / the version |
 
 **Modes** (press `1`–`6`, or use the controls panel)
