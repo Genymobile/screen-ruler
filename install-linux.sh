@@ -130,9 +130,18 @@ DESKTOP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 mkdir -p "$DESKTOP_DIR"
 DESKTOP_FILE="$DESKTOP_DIR/$APP_ID.desktop"
 
-# Escape the path per the Desktop Entry spec: backslashes first, then spaces.
+# Write the path as one Exec argument, per the Desktop Entry spec. It is always
+# quoted, which is simpler than deciding when it must be. Inside the quotes, \,
+# ", ` and $ take a backslash (\ first, so the others' backslashes are not
+# doubled), and % is doubled so it is not read as a field code. The Exec value
+# is then a key-file string, which doubles every backslash once more.
 DESKTOP_EXEC="${EXEC_PATH//\\/\\\\}"
-DESKTOP_EXEC="${DESKTOP_EXEC// /\\ }"
+DESKTOP_EXEC="${DESKTOP_EXEC//\"/\\\"}"
+DESKTOP_EXEC="${DESKTOP_EXEC//\`/\\\`}"
+DESKTOP_EXEC="${DESKTOP_EXEC//\$/\\\$}"
+DESKTOP_EXEC="${DESKTOP_EXEC//%/%%}"
+DESKTOP_EXEC="\"$DESKTOP_EXEC\""
+DESKTOP_EXEC="${DESKTOP_EXEC//\\/\\\\}"
 
 # Started from the application list, Screen Ruler waits this long before its
 # screenshot: otherwise the launcher's closing animation would be in it. Keyboard
@@ -158,6 +167,10 @@ Keywords=ruler;measure;pixel;screen;
 EOF
 
 echo "Installed desktop entry → $DESKTOP_FILE"
+# GLib looks for the program before it undoes the doubled %, and finds none.
+if [[ "$EXEC_PATH" == *%* ]]; then
+    echo "The install path contains '%': some desktops, GNOME among them, cannot read such an entry and will not list $APP_NAME. The keyboard shortcut is not affected."
+fi
 
 # Update the MIME-type database (not required for launcher visibility, but
 # harmless and expected by some desktop environments).
