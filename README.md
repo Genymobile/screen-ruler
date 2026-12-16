@@ -4,8 +4,6 @@ A smart, edge-detection-based screen ruler for Linux, Windows and macOS.
 
 Move your mouse cursor over any UI element and instantly read the **width** and **height** of the space between the nearest edges — buttons, panels, windows, icons — with no clicking or dragging required.
 
-> **screen-ruler is in preview.** v0.1 has every measurement tool in quick mode: measure, copy, quit. Session mode (persistent annotations, undo/redo, Markdown and image export) is ported but not released yet: it ships in v0.2, or [build from source](#build-from-source) to use it now.
-
 ## How it works
 
 At launch, screen-ruler takes a one-time screenshot of every monitor and detects edges in it with a Canny edge detector that works on colour, so a step between two colours of equal brightness still counts. It then covers each monitor with a fullscreen overlay showing that screenshot. As the mouse moves, rays are cast North / South / East / West from the cursor until they hit an edge or the screen boundary, and the distances are shown next to the cursor as **W × H**.
@@ -140,8 +138,8 @@ For manual setup on any platform, see [docs/manual-shortcut-setup.md](docs/manua
 
 ## Known limitations
 
-- Session mode is not in a release yet: [build from source](#build-from-source) to use it.
 - Tested live on GNOME Wayland (mixed scales, several monitors) and Windows 11 (several monitors, one rotated). KDE, wlroots compositors (Sway, Hyprland), X11 and macOS haven't been tested yet.
+- An image export that spans two screens hasn't been tested by hand yet.
 
 ## Contributing
 
