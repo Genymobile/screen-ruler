@@ -117,6 +117,8 @@ On GNOME, the script also allows Screen Ruler, when started from the application
 gdbus call --session --dest org.freedesktop.impl.portal.PermissionStore --object-path /org/freedesktop/impl/portal/PermissionStore --method org.freedesktop.impl.portal.PermissionStore.SetPermission screenshot true screenshot screen-ruler "['no']"
 ```
 
+To allow it by hand, for example for a desktop entry of your own, run the same command with `"['yes']"` in place of `"['no']"`, and with the entry's file name without `.desktop` in place of `screen-ruler`.
+
 ### macOS
 
 After [building from source](#build-from-source):

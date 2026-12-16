@@ -87,6 +87,21 @@ fn names_a_display(value: Option<&std::ffi::OsStr>) -> bool {
     value.is_some_and(|v| !v.is_empty())
 }
 
+/// The capture hint on Wayland.
+///
+/// GNOME shows the portal's prompt only to the focused app, and the ruler has
+/// no window before its screenshot. Started from a desktop entry, the request
+/// is refused without a prompt, so "when prompted" alone would mislead; the
+/// README gives the by-hand fix because a hand-made entry has another name.
+const WAYLAND_HINT: &str = "On Wayland, allow the screenshot request from the desktop portal \
+     when prompted. On GNOME, when Screen Ruler is started from a desktop entry, such as the \
+     application list, no prompt can be shown and the screenshot is refused: install-linux.sh \
+     allows it, and the README shows how to allow it by hand under \
+     \"Global keyboard shortcut\" > \"Linux\". \
+     Unless the compositor supports wlr-screencopy (Sway, Hyprland, river, Wayfire), \
+     a portal implementation (xdg-desktop-portal plus a backend such as \
+     xdg-desktop-portal-gnome or -kde) must be running.";
+
 /// A platform-specific hint shown when capture fails, so the user knows what to
 /// grant or install rather than just seeing an error.
 pub fn permission_hint() -> &'static str {
@@ -97,10 +112,7 @@ pub fn permission_hint() -> &'static str {
         "Check that the app is allowed to capture the screen and is not blocked by a \
          protected-content policy."
     } else if is_wayland_session() {
-        "On Wayland, allow the screenshot request from the desktop portal when prompted. \
-         Unless the compositor supports wlr-screencopy (Sway, Hyprland, river, Wayfire), \
-         a portal implementation (xdg-desktop-portal plus a backend such as \
-         xdg-desktop-portal-gnome or -kde) must be running."
+        WAYLAND_HINT
     } else {
         "Check that the X server allows screen capture for this session."
     }
@@ -192,5 +204,25 @@ mod tests {
             error.to_string(),
             "no display could be captured: wlr-screencopy: unsupported"
         );
+    }
+
+    /// The README, read at build time so that a drift fails `cargo test`.
+    const README: &str = include_str!("../../../../README.md");
+
+    #[test]
+    fn the_wayland_hint_points_to_readme_instructions_that_allow_the_screenshot() {
+        assert!(
+            WAYLAND_HINT.contains("under \"Global keyboard shortcut\" > \"Linux\""),
+            "{WAYLAND_HINT}"
+        );
+        // Normalised, so that a CRLF checkout reads the same.
+        let readme = README.replace("\r\n", "\n");
+        let linux = readme
+            .split("\n## Global keyboard shortcut\n")
+            .nth(1)
+            .and_then(|section| section.split("\n### Linux\n").nth(1))
+            .and_then(|rest| rest.split("\n#").next())
+            .expect("the README has Global keyboard shortcut > Linux");
+        assert!(linux.contains("\"['yes']\""), "{linux}");
     }
 }
