@@ -306,17 +306,13 @@ install_kde_shortcut() {
     local group="$APP_ID.desktop"
     local binding="Meta+Shift+R"
 
-    # Write the shortcut entry.
+    # Write the shortcut entry. The global shortcut daemon reserves the name
+    # `_launch` for starting the desktop entry itself, with its main Exec, so
+    # the entry needs no desktop action for it.
     "$kwrite" --file "$config_file" --group "$group" \
         --key "_k_friendly_name" "$APP_NAME" || return 1
     "$kwrite" --file "$config_file" --group "$group" \
         --key "_launch" "${binding},none,Launch ${APP_NAME}" || return 1
-
-    # Also add an Actions line to the .desktop file so KDE can map it.
-    if ! grep -q "^Actions=" "$DESKTOP_FILE"; then
-        printf '\nActions=_launch;\n\n[Desktop Action _launch]\nName=Launch %s\nExec=%s\n' \
-            "$APP_NAME" "$DESKTOP_EXEC" >> "$DESKTOP_FILE" || return 1
-    fi
 
     # Rebuild KDE's system config cache.
     if   command -v kbuildsycoca6 &>/dev/null; then kbuildsycoca6 2>/dev/null || true
