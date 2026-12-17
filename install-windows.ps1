@@ -29,18 +29,19 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $AppName = 'Screen Ruler'
+# Must equal APP_ID in crates/ruler-app/src/main.rs; a test there fails when they differ.
 $AppId   = 'screen-ruler'
 
 # --- Locate the built binary ------------------------------------------------
 
 if (-not $Binary) {
     $Binary = @(
-        (Join-Path $PSScriptRoot 'screen-ruler.exe'),
-        (Join-Path $PSScriptRoot 'target\release\screen-ruler.exe')
+        (Join-Path $PSScriptRoot "$AppId.exe"),
+        (Join-Path $PSScriptRoot "target\release\$AppId.exe")
     ) | Where-Object { Test-Path $_ } | Select-Object -First 1
 }
 if (-not $Binary -or -not (Test-Path $Binary)) {
-    Write-Error "screen-ruler.exe not found.`nBuild it first:  cargo build --release   (or pass -Binary C:\path\to\screen-ruler.exe)" -ErrorAction Continue
+    Write-Error "$AppId.exe not found.`nBuild it first:  cargo build --release   (or pass -Binary C:\path\to\$AppId.exe)" -ErrorAction Continue
     exit 1
 }
 

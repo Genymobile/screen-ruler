@@ -30,6 +30,13 @@ use slint::winit_030::WinitWindowAccessor;
 use slint::{ComponentHandle, Image, Rgba8Pixel, SharedPixelBuffer};
 use surface::Surface;
 
+/// The application id. A Wayland compositor matches the open overlay to the
+/// desktop entry of that name to show its icon and name, and the install
+/// scripts name the binary, the desktop entry, the icon and the screenshot
+/// permission after it. Nothing ties these together at run time, so the tests
+/// below fail when one of them drifts from this value.
+const APP_ID: &str = "screen-ruler";
+
 fn main() -> ExitCode {
     attach_parent_console();
     let options = match cli::parse(std::env::args().skip(1)) {
@@ -85,10 +92,7 @@ fn run(options: &Options) -> Result<(), String> {
         .backend_name("winit".into())
         .select()
         .map_err(|e| format!("cannot start the winit backend: {e}"))?;
-    // The name of the desktop entry `install-linux.sh` writes: a Wayland
-    // compositor uses it to give the open overlay that entry's icon and name.
-    slint::set_xdg_app_id("screen-ruler")
-        .map_err(|e| format!("cannot set the application id: {e}"))?;
+    slint::set_xdg_app_id(APP_ID).map_err(|e| format!("cannot set the application id: {e}"))?;
 
     // `--delay` lets what is moving on screen settle before the one screenshot
     // the session measures: the closing animation of the launcher that started
@@ -180,4 +184,60 @@ fn place(
         );
     }
     window.set_fullscreen(Some(Fullscreen::Borderless(target)));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The README, read at build time so that a drift fails `cargo test`.
+    const README: &str = include_str!("../../../README.md");
+    const INSTALL_LINUX: &str = include_str!("../../../install-linux.sh");
+    const INSTALL_WINDOWS: &str = include_str!("../../../install-windows.ps1");
+
+    #[test]
+    fn the_cargo_binary_is_named_after_the_app_id() {
+        assert_eq!(env!("CARGO_BIN_NAME"), APP_ID);
+    }
+
+    #[test]
+    fn install_linux_sets_its_app_id_to_the_app_id() {
+        let value = INSTALL_LINUX
+            .lines()
+            .find_map(|line| line.strip_prefix("APP_ID="))
+            .expect("install-linux.sh assigns APP_ID");
+        assert_eq!(value, format!("\"{APP_ID}\""));
+    }
+
+    #[test]
+    fn install_windows_sets_its_app_id_to_the_app_id() {
+        // The assignment is aligned with its neighbours: `$AppId   = '...'`.
+        let value = INSTALL_WINDOWS
+            .lines()
+            .find_map(|line| line.strip_prefix("$AppId")?.trim_start().strip_prefix('='))
+            .expect("install-windows.ps1 assigns $AppId");
+        assert_eq!(value.trim(), format!("'{APP_ID}'"));
+    }
+
+    #[test]
+    fn the_icon_asset_is_named_after_the_app_id() {
+        let icon = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("assets")
+            .join(format!("{APP_ID}.svg"));
+        assert!(icon.is_file(), "{} is missing", icon.display());
+    }
+
+    #[test]
+    fn the_readme_permission_store_command_names_the_app_id() {
+        // Normalised, so that a CRLF checkout reads the same.
+        let readme = README.replace("\r\n", "\n");
+        let linux = readme
+            .split("\n## Global keyboard shortcut\n")
+            .nth(1)
+            .and_then(|section| section.split("\n### Linux\n").nth(1))
+            .and_then(|rest| rest.split("\n#").next())
+            .expect("the README has Global keyboard shortcut > Linux");
+        let command = format!("screenshot {APP_ID} \"['no']\"");
+        assert!(linux.contains(&command), "{linux}");
+    }
 }

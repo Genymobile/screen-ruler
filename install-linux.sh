@@ -21,7 +21,8 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 INSTALL_DIR="$PWD"
 BINARY=""
 APP_NAME="Screen Ruler"
-# Must equal the app id set in crates/ruler-app/src/main.rs, which ties the open window to $APP_ID.desktop.
+# Must equal APP_ID in crates/ruler-app/src/main.rs, which ties the open window to $APP_ID.desktop;
+# a test there fails when they differ.
 APP_ID="screen-ruler"
 SHORTCUT_DISPLAY="Super+Shift+R"
 
@@ -29,8 +30,8 @@ usage() {
     echo "Usage: $0 [-d INSTALL_DIR] [-b BINARY]"
     echo
     echo "  -d DIR   Install the binary into DIR (default: current directory)"
-    echo "  -b FILE  Install FILE (default: the screen-ruler binary next to this"
-    echo "           script, else target/release/screen-ruler)"
+    echo "  -b FILE  Install FILE (default: the $APP_ID binary next to this"
+    echo "           script, else target/release/$APP_ID)"
     echo "  -h       Show this help"
     exit 0
 }
@@ -47,13 +48,13 @@ done
 # --- Locate the built binary ------------------------------------------------
 
 if [[ -z "$BINARY" ]]; then
-    for candidate in "$SCRIPT_DIR/screen-ruler" "$SCRIPT_DIR/target/release/screen-ruler"; do
+    for candidate in "$SCRIPT_DIR/$APP_ID" "$SCRIPT_DIR/target/release/$APP_ID"; do
         if [[ -f "$candidate" ]]; then BINARY="$candidate"; break; fi
     done
 fi
 if [[ -z "$BINARY" || ! -f "$BINARY" ]]; then
-    echo "Error: screen-ruler binary not found${BINARY:+ at $BINARY}."
-    echo "Build it first:  cargo build --release   (or pass -b /path/to/screen-ruler)"
+    echo "Error: $APP_ID binary not found${BINARY:+ at $BINARY}."
+    echo "Build it first:  cargo build --release   (or pass -b /path/to/$APP_ID)"
     exit 1
 fi
 
@@ -252,7 +253,7 @@ install_gnome_shortcut() {
     local current
     current="$(gsettings get "$schema" custom-keybindings)" || return 1
 
-    # Check if screen-ruler is already registered in any slot.
+    # Check if $APP_ID is already registered in any slot.
     local slots
     slots="$(echo "$current" | tr -d "[]' " | tr ',' '\n')"
     for slot in $slots; do
@@ -355,8 +356,8 @@ install_hyprland_shortcut() {
             return
         fi
         # Block exists but points to a different path — update it below.
-    elif grep -qE "bind.*exec.*screen-ruler" "$config"; then
-        echo "Hyprland: screen-ruler binding already present in $config"
+    elif grep -qE "bind.*exec.*$APP_ID" "$config"; then
+        echo "Hyprland: $APP_ID binding already present in $config"
         return
     fi
 
@@ -404,8 +405,8 @@ install_sway_shortcut() {
             echo "Sway: shortcut already up to date in $config"
             return
         fi
-    elif grep -qE "bindsym.*exec.*screen-ruler" "$config"; then
-        echo "Sway: screen-ruler binding already present in $config"
+    elif grep -qE "bindsym.*exec.*$APP_ID" "$config"; then
+        echo "Sway: $APP_ID binding already present in $config"
         return
     fi
 
