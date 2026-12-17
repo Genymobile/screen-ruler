@@ -39,6 +39,10 @@ pub const EDGE_PREVIEW: Duration = Duration::from_millis(1000);
 /// Slider and wheel adjustment bounds.
 pub const SNAP_DISTANCE_MAX: f32 = 30.0;
 pub const COLOR_RADIUS_MAX: f32 = 24.0;
+/// Top of the sensitivity dial, whose bottom is 0: the slider's maximum and
+/// the range `--sensitivity` accepts and `--help` and the README state. The
+/// mapping onto Canny thresholds in `edges` places its anchors on this 0..100
+/// scale, so moving the top means retuning them.
 pub const SENSITIVITY_MAX: f32 = 100.0;
 /// Default edge-snap radius in logical pixels.
 pub const DEFAULT_SNAP_DISTANCE: f32 = 10.0;

@@ -7,12 +7,18 @@
 use std::time::Duration;
 
 use ruler_core::edges;
-use ruler_core::state::{Mode, MODE_COUNT};
+use ruler_core::state::{Mode, MODE_COUNT, SENSITIVITY_MAX};
 
 /// The longest `--delay`, in milliseconds. Ten seconds is ample to open a menu
 /// or let an animation end; a longer wait is more likely a typo, such as a
 /// value meant in seconds, than a need.
 pub const MAX_DELAY_MS: u64 = 10_000;
+
+/// The largest `--threshold-low` or `--threshold-high`, whose smallest is 0.
+/// The detector itself takes any `u16`, as the gradient of a hard
+/// black-to-white step reaches about 640 once blurred: this cap is the
+/// command line's choice, not a limit of Canny.
+pub const MAX_THRESHOLD: u16 = 255;
 
 /// Parsed command-line options.
 #[derive(Debug, PartialEq)]
@@ -89,10 +95,10 @@ USAGE:
     screen-ruler [OPTIONS]
 
 OPTIONS:
-    --sensitivity N        Edge-detection sensitivity, 0-100 (default: {default}).
+    --sensitivity N        Edge-detection sensitivity, 0-{max_sensitivity} (default: {default}).
                            Higher finds more edges.
-    --threshold-low N      Lower Canny threshold, 0-255. Overrides --sensitivity.
-    --threshold-high N     Upper Canny threshold, 0-255. Overrides --sensitivity.
+    --threshold-low N      Lower Canny threshold, 0-{max_threshold}. Overrides --sensitivity.
+    --threshold-high N     Upper Canny threshold, 0-{max_threshold}. Overrides --sensitivity.
     --debug-edge-overlay   Keep the detected edge map visible.
     --delay MS             Wait MS milliseconds, 0-{max_delay}, before taking the
                            screenshot (default: 0), so that a closing launcher
@@ -119,6 +125,8 @@ KEYS
     Esc / Q        Quit; in session mode, Esc leaves the session first
 ",
         default = edges::DEFAULT_SENSITIVITY,
+        max_sensitivity = SENSITIVITY_MAX,
+        max_threshold = MAX_THRESHOLD,
         last = MODE_COUNT,
         max_delay = MAX_DELAY_MS,
         modes = modes_block(),
@@ -204,9 +212,13 @@ where
             "--debug-edge-overlay" => options.debug_edges = true,
             "--sensitivity" => match take_value("--sensitivity") {
                 Ok(value) => match value.parse::<f32>() {
-                    Ok(parsed) if (0.0..=100.0).contains(&parsed) => options.sensitivity = parsed,
+                    Ok(parsed) if (0.0..=SENSITIVITY_MAX).contains(&parsed) => {
+                        options.sensitivity = parsed
+                    }
                     Ok(parsed) => {
-                        return Parsed::Error(format!("--sensitivity must be 0-100, got {parsed}"))
+                        return Parsed::Error(format!(
+                            "--sensitivity must be 0-{SENSITIVITY_MAX}, got {parsed}"
+                        ))
                     }
                     Err(_) => {
                         return Parsed::Error(format!(
@@ -239,7 +251,7 @@ where
                     Err(e) => return Parsed::Error(e),
                 };
                 match value.parse::<u16>() {
-                    Ok(parsed) if parsed <= 255 => {
+                    Ok(parsed) if parsed <= MAX_THRESHOLD => {
                         if name == "--threshold-low" {
                             low = Some(parsed);
                         } else {
@@ -247,7 +259,9 @@ where
                         }
                     }
                     _ => {
-                        return Parsed::Error(format!("{name} must be 0-255, got '{value}'"));
+                        return Parsed::Error(format!(
+                            "{name} must be 0-{MAX_THRESHOLD}, got '{value}'"
+                        ));
                     }
                 }
             }
@@ -335,6 +349,31 @@ mod tests {
         assert!(usage().contains(&expected), "{}", usage());
     }
 
+    /// The `--help` line that describes `option`.
+    fn help_line(option: &str) -> String {
+        usage()
+            .lines()
+            .find(|line| line.trim_start().starts_with(option))
+            .unwrap_or_else(|| panic!("--help has a {option} line"))
+            .to_string()
+    }
+
+    #[test]
+    fn the_help_text_states_the_real_sensitivity_range() {
+        let line = help_line("--sensitivity N");
+        let range = format!("sensitivity, 0-{SENSITIVITY_MAX} ");
+        assert!(line.contains(&range), "missing {range:?} in {line:?}");
+    }
+
+    #[test]
+    fn the_help_text_states_the_real_threshold_range() {
+        let range = format!("Canny threshold, 0-{MAX_THRESHOLD}.");
+        for option in ["--threshold-low N", "--threshold-high N"] {
+            let line = help_line(option);
+            assert!(line.contains(&range), "missing {range:?} in {line:?}");
+        }
+    }
+
     #[test]
     fn the_help_text_states_the_real_default_sensitivity() {
         let expected = format!("(default: {})", edges::DEFAULT_SENSITIVITY);
@@ -374,6 +413,31 @@ mod tests {
         // Formatted as `usage()` formats it.
         let row = format!("| `--sensitivity N` | {} |", edges::DEFAULT_SENSITIVITY);
         assert!(usage_section(README).contains(&row), "missing {row:?}");
+    }
+
+    /// The README `## Usage` options-table row that describes `option`.
+    fn readme_row(option: &str) -> &'static str {
+        let start = format!("| `{option}` |");
+        usage_section(README)
+            .lines()
+            .find(|line| line.starts_with(&start))
+            .unwrap_or_else(|| panic!("the README has a {option} row"))
+    }
+
+    #[test]
+    fn the_readme_states_the_real_sensitivity_range() {
+        let row = readme_row("--sensitivity N");
+        let range = format!("sensitivity, 0–{SENSITIVITY_MAX}.");
+        assert!(row.contains(&range), "missing {range:?} in {row:?}");
+    }
+
+    #[test]
+    fn the_readme_states_the_real_threshold_range() {
+        let range = format!("Canny threshold, 0–{MAX_THRESHOLD}.");
+        for option in ["--threshold-low N", "--threshold-high N"] {
+            let row = readme_row(option);
+            assert!(row.contains(&range), "missing {range:?} in {row:?}");
+        }
     }
 
     #[test]
@@ -442,6 +506,25 @@ mod tests {
     fn sensitivity_accepts_both_argument_forms() {
         assert_eq!(run(&["--sensitivity", "42"]).sensitivity, 42.0);
         assert_eq!(run(&["--sensitivity=42"]).sensitivity, 42.0);
+    }
+
+    #[test]
+    fn sensitivity_accepts_zero_and_the_maximum() {
+        for value in [0.0, SENSITIVITY_MAX] {
+            assert_eq!(
+                run(&["--sensitivity", &value.to_string()]).sensitivity,
+                value
+            );
+        }
+    }
+
+    #[test]
+    fn a_sensitivity_above_the_maximum_is_rejected() {
+        let value = (SENSITIVITY_MAX + 1.0).to_string();
+        assert_eq!(
+            error(&["--sensitivity", &value]),
+            format!("--sensitivity must be 0-{SENSITIVITY_MAX}, got {value}")
+        );
     }
 
     #[test]
@@ -521,6 +604,24 @@ mod tests {
         assert!(options.sensitivity > 0.0);
         let (_, default_high) = edges::sensitivity_to_thresholds(edges::DEFAULT_SENSITIVITY);
         assert_eq!(options.thresholds, Some((5, default_high)));
+    }
+
+    #[test]
+    fn a_threshold_at_the_maximum_is_accepted() {
+        let maximum = MAX_THRESHOLD.to_string();
+        let options = run(&["--threshold-low", "0", "--threshold-high", &maximum]);
+        assert_eq!(options.thresholds, Some((0, MAX_THRESHOLD)));
+    }
+
+    #[test]
+    fn a_threshold_above_the_maximum_is_rejected() {
+        let value = (MAX_THRESHOLD + 1).to_string();
+        for name in ["--threshold-low", "--threshold-high"] {
+            assert_eq!(
+                error(&[name, &value]),
+                format!("{name} must be 0-{MAX_THRESHOLD}, got '{value}'")
+            );
+        }
     }
 
     #[test]
