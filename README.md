@@ -153,7 +153,7 @@ For manual setup on any platform, see [docs/manual-shortcut-setup.md](docs/manua
 
 ## Contributing
 
-The Rust workspace is in `crates/`: `ruler-core` holds everything that doesn't depend on the UI toolkit (capture, edge detection, measurement, colour, clipboard, interaction state), and `ruler-app` is the Slint UI.
+The Rust workspace is in `crates/`: `ruler-core` holds everything that doesn't depend on the UI toolkit (capture, edge detection, measurement, colour, clipboard, interaction state), and `ruler-app` is the Slint UI. [docs/architecture.md](docs/architecture.md) explains how the code fits together.
 
 ```bash
 cargo test --workspace
