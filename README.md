@@ -148,7 +148,6 @@ For manual setup on any platform, see [docs/manual-shortcut-setup.md](docs/manua
 ## Known limitations
 
 - Tested live on GNOME Wayland (mixed scales, several monitors) and Windows 11 (several monitors, one rotated). KDE, wlroots compositors (Sway, Hyprland), X11 and macOS haven't been tested yet.
-- An image export that spans two screens hasn't been tested by hand yet.
 
 ## Contributing
 
