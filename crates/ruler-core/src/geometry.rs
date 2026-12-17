@@ -3,10 +3,13 @@
 //! The app juggles three, and mixing them up is the easiest way to break
 //! multi-monitor support, so they get distinct types:
 //!
-//! * **virtual device px** — the whole desktop in physical pixels. What the
-//!   window system reports for monitor placement.
-//! * **monitor logical px** — one monitor, origin at its top-left, divided by
-//!   that monitor's scale factor. What the UI draws in and measurements use.
+//! * **virtual device px** — the whole desktop in device pixels, as the
+//!   capture backend places each monitor: it converts what the window system
+//!   reports at the monitor's own density. Window placement matches monitors
+//!   by name first, and falls back on this position.
+//! * **monitor logical px** — one monitor, origin at its top-left: the logical
+//!   px of the overlay window on it. What the UI draws in and measurements
+//!   use.
 //! * **monitor image px** — one monitor's captured screenshot, in physical
 //!   pixels. The edge and region maps live here.
 //!
