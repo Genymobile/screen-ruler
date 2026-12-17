@@ -114,13 +114,18 @@ KEYS
     Drag           Select a rectangle (modes 2 and 4), then click or Enter
     Enter          Copy the current selection and quit
     Ctrl+C         Copy the measurement and quit
-    Wheel          Adjust the active mode's control
+    Wheel          Adjust the active mode's control; while a guide is
+                   being placed, the snap distance
     Tab            Toggle session mode, where measurements stay on screen:
                    click or drag places one, Ctrl+C copies them all as
                    Markdown and quits, Ctrl+Shift+C copies a dragged
                    region, or the clicked screen, as an image with its
                    annotations and quits (Esc cancels), Ctrl+Z or Z undoes,
                    Ctrl+Shift+Z redoes, Tab or Esc leaves it
+    G              Place a guide, a line across the screen that snaps to
+                   edges, in session mode (entered if need be): G again
+                   turns it between vertical and horizontal, a click
+                   places it, Esc cancels
     ? or H         Toggle the shortcut overlay
     Esc / Q        Quit; in session mode, Esc leaves the session first
 ",
@@ -153,6 +158,7 @@ pub const KEYS: &[&str] = &[
     "Ctrl+Z",
     "Z",
     "Ctrl+Shift+Z",
+    "G",
     "Esc",
     "Q",
 ];

@@ -47,6 +47,13 @@ pub const SENSITIVITY_MAX: f32 = 100.0;
 /// Default edge-snap radius in logical pixels.
 pub const DEFAULT_SNAP_DISTANCE: f32 = 10.0;
 
+/// The dials while a guide is placed, whatever the mode: a guide snaps, so it
+/// needs the two dials snapping depends on, the snap radius first, for the
+/// wheel, then the sensitivity that decides whether there is an edge to snap
+/// to. The mode's own first dial may be neither, such as the crosshair's
+/// sensitivity or the colour picker's radius.
+const GUIDE_CONTROLS: &[Control] = &[Control::SnapDistance, Control::Sensitivity];
+
 /// Below this delta a line counts as near-horizontal or near-vertical, and both
 /// the distance summary and the distance overlay drop their per-axis breakdown.
 pub const DELTA_BREAKDOWN_THRESHOLD: f32 = 8.0;
@@ -54,7 +61,8 @@ pub const DELTA_BREAKDOWN_THRESHOLD: f32 = 8.0;
 /// A dial a mode puts on the controls panel.
 ///
 /// A mode declares an ordered list of these. The panel shows all of them, and
-/// the wheel drives the first. Modes that snap need two — the snap radius and
+/// the wheel drives the first. While a guide is placed, the guide's own list,
+/// [`GUIDE_CONTROLS`], takes the mode's place. Modes that snap need two — the snap radius and
 /// the sensitivity that decides whether there is an edge there to snap to — and
 /// with one dial per mode, point distance would snap against an edge map it had
 /// no way to tune.
@@ -235,7 +243,8 @@ modes! {
 
 /// Facts derived from the mode table rather than declared in it.
 impl Mode {
-    /// The dial the wheel drives: the first one the mode declares.
+    /// The mode's first dial: the one the wheel drives when no guide is being
+    /// placed (see [`RulerState::controls`]).
     pub fn primary_control(self) -> Control {
         // The macro requires at least one control per mode, so this cannot panic.
         self.controls()[0]
@@ -258,6 +267,62 @@ impl Mode {
     }
 }
 
+/// Which way a guide runs across its monitor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Orientation {
+    Vertical,
+    Horizontal,
+}
+
+impl Orientation {
+    /// The other orientation, as G switches to while a guide is placed.
+    pub fn turned(self) -> Orientation {
+        match self {
+            Orientation::Vertical => Orientation::Horizontal,
+            Orientation::Horizontal => Orientation::Vertical,
+        }
+    }
+
+    /// The position of a guide of this orientation through `point`: its x
+    /// for a vertical guide, its y for a horizontal one.
+    pub fn position(self, point: Point) -> f32 {
+        match self {
+            Orientation::Vertical => point.x,
+            Orientation::Horizontal => point.y,
+        }
+    }
+
+    /// `point` moved across a guide of this orientation, to `position`.
+    fn moved_to(self, point: Point, position: f32) -> Point {
+        match self {
+            Orientation::Vertical => Point {
+                x: position,
+                ..point
+            },
+            Orientation::Horizontal => Point {
+                y: position,
+                ..point
+            },
+        }
+    }
+
+    /// The coordinate a guide's position is on.
+    fn coordinate(self) -> &'static str {
+        match self {
+            Orientation::Vertical => "x",
+            Orientation::Horizontal => "y",
+        }
+    }
+
+    /// Heading used for a guide of this orientation in the Markdown export.
+    fn export_title(self) -> &'static str {
+        match self {
+            Orientation::Vertical => "Vertical guide",
+            Orientation::Horizontal => "Horizontal guide",
+        }
+    }
+}
+
 /// What a placed annotation records.
 #[derive(Clone, Debug, PartialEq)]
 pub enum AnnotationKind {
@@ -271,6 +336,9 @@ pub enum AnnotationKind {
     Rect {
         width: f32,
         height: f32,
+        /// Which of the rectangle modes measured it, for its heading in the
+        /// Markdown export. Each other kind is measured by one mode only.
+        mode: Mode,
     },
     Color {
         sample: Sample,
@@ -280,15 +348,35 @@ pub enum AnnotationKind {
         to_x: f32,
         to_y: f32,
     },
+    /// A line across the whole monitor, through the annotation's `at`. No
+    /// mode measures it: G places it in any mode.
+    Guide {
+        orientation: Orientation,
+    },
+}
+
+impl AnnotationKind {
+    /// Heading used for it in the Markdown export: its mode's, or, for a
+    /// guide, its orientation's.
+    fn export_title(&self) -> &'static str {
+        match self {
+            AnnotationKind::Crosshair { .. } => Mode::Crosshair.export_title(),
+            AnnotationKind::Rect { mode, .. } => mode.export_title(),
+            AnnotationKind::Color { .. } => Mode::ColorPicker.export_title(),
+            AnnotationKind::Distance { .. } => Mode::Distance.export_title(),
+            AnnotationKind::Guide { orientation } => orientation.export_title(),
+        }
+    }
 }
 
 /// One persistent annotation placed in session mode.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Annotation {
     /// Anchor point: the cursor for crosshair/colour, the top-left for a
-    /// rectangle, point A for a distance.
+    /// rectangle, point A for a distance. For a guide, the point it was
+    /// placed at: its x for a vertical guide, or its y for a horizontal one,
+    /// is the guide's position.
     pub at: Point,
-    pub mode: Mode,
     pub kind: AnnotationKind,
 }
 
@@ -299,8 +387,11 @@ impl Annotation {
     pub fn test_rect(x: f32, y: f32, width: f32, height: f32) -> Annotation {
         Annotation {
             at: Point { monitor: 0, x, y },
-            mode: Mode::RectDrag,
-            kind: AnnotationKind::Rect { width, height },
+            kind: AnnotationKind::Rect {
+                width,
+                height,
+                mode: Mode::RectDrag,
+            },
         }
     }
 }
@@ -315,10 +406,13 @@ impl Annotation {
                 west,
                 east,
             } => format_size(east - west, south - north),
-            AnnotationKind::Rect { width, height } => format_size(*width, *height),
+            AnnotationKind::Rect { width, height, .. } => format_size(*width, *height),
             AnnotationKind::Color { sample, .. } => sample.summary(),
             AnnotationKind::Distance { to_x, to_y } => {
                 format_distance_summary(self.at.x, self.at.y, *to_x, *to_y)
+            }
+            AnnotationKind::Guide { orientation } => {
+                format_guide(*orientation, orientation.position(self.at))
             }
         }
     }
@@ -335,11 +429,22 @@ pub fn format_size(width: f32, height: f32) -> String {
 
 /// Formats a scalar pixel distance with at most one decimal place.
 pub fn format_distance(value: f32) -> String {
+    format!("{} px", format_tenths(value))
+}
+
+/// Formats a guide's position as its label shows it, without a unit, to at
+/// most one decimal place: `x = 412`, `y = 230.5`.
+pub fn format_guide(orientation: Orientation, position: f32) -> String {
+    format!("{} = {}", orientation.coordinate(), format_tenths(position))
+}
+
+/// A pixel value to at most one decimal place, without its unit.
+fn format_tenths(value: f32) -> String {
     let rounded = (value * 10.0).round() / 10.0;
     if (rounded - rounded.round()).abs() < f32::EPSILON {
-        format!("{} px", rounded.round())
+        format!("{}", rounded.round())
     } else {
-        format!("{rounded:.1} px")
+        format!("{rounded:.1}")
     }
 }
 
@@ -551,6 +656,29 @@ impl DragState {
     }
 }
 
+/// A guide being placed: from G, or the Guide button, until a click places it
+/// or something cancels it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GuidePlacement {
+    pub orientation: Orientation,
+    /// Where a click would place it: the cursor, moved across the guide onto
+    /// an edge when one is in range. `None` until the pointer is known.
+    pub at: Option<Point>,
+    /// Whether `at` was pulled onto an edge.
+    pub snapped: bool,
+}
+
+impl GuidePlacement {
+    /// Moves the preview to `pointer`, or, when an edge was in range there,
+    /// across to `snapped`, the position the guide snaps to.
+    pub fn follow(&mut self, pointer: Point, snapped: Option<f32>) {
+        self.snapped = snapped.is_some();
+        self.at = Some(snapped.map_or(pointer, |position| {
+            self.orientation.moved_to(pointer, position)
+        }));
+    }
+}
+
 /// The whole application's interaction state.
 pub struct RulerState {
     pub mode: Mode,
@@ -580,6 +708,8 @@ pub struct RulerState {
     pub sample: Option<(Point, Sample)>,
     /// First placed point, while awaiting the second.
     pub distance_anchor: Option<Point>,
+    /// The guide being placed, if any. Only ever set in a session.
+    pub guide: Option<GuidePlacement>,
 
     /// Whether the image export waits for a drag or a click, armed by
     /// Ctrl+Shift+C or the IMG button.
@@ -624,6 +754,7 @@ impl RulerState {
             container: None,
             sample: None,
             distance_anchor: None,
+            guide: None,
             export_armed: false,
             export_drag: DragState::default(),
             help_visible: true,
@@ -648,10 +779,12 @@ impl RulerState {
 
     // ---------------------------------------------------------------- modes
 
-    /// Switches mode, discarding any selection that does not carry over.
+    /// Switches mode, discarding any selection that does not carry over,
+    /// and the guide being placed.
     pub fn set_mode(&mut self, mode: Mode) {
         self.cancel_hold();
         self.cancel_export();
+        self.cancel_guide();
         if self.mode == mode {
             return;
         }
@@ -758,6 +891,7 @@ impl RulerState {
     /// ```text
     /// - Rectangle @ (12, 34) on monitor 2: 100 × 50 px
     /// - Distance on monitor 1: A(5, 6) → B(105, 6) — 100 px
+    /// - Vertical guide at x = 412 px on monitor 2
     /// ```
     pub fn annotations_markdown(&self) -> String {
         let spans_monitors = self
@@ -767,7 +901,7 @@ impl RulerState {
         self.annotations
             .iter()
             .map(|annotation| {
-                let title = annotation.mode.export_title();
+                let title = annotation.kind.export_title();
                 let measurement = annotation.measurement_text();
                 // Numbered from 1 in capture order: by top edge, then by
                 // left edge.
@@ -777,10 +911,14 @@ impl RulerState {
                 } else {
                     String::new()
                 };
-                match annotation.mode {
+                match annotation.kind {
+                    // A guide is only a position, which its measurement is.
+                    AnnotationKind::Guide { .. } => {
+                        format!("- {title} at {measurement} px{monitor}")
+                    }
                     // A distance already names both endpoints, so prefixing it
                     // with a single anchor coordinate would be redundant.
-                    Mode::Distance => format!("- {title}{monitor}: {measurement}"),
+                    AnnotationKind::Distance { .. } => format!("- {title}{monitor}: {measurement}"),
                     _ => {
                         let (x, y) = (annotation.at.x.round(), annotation.at.y.round());
                         format!("- {title} @ ({x}, {y}){monitor}: {measurement}")
@@ -804,6 +942,16 @@ impl RulerState {
 
     // ------------------------------------------------------------- session
 
+    /// Enters session mode and says so: Tab and the SESSION button from quick
+    /// mode, and G, since a guide is an annotation.
+    pub fn enter_session(&mut self) {
+        if self.session {
+            return;
+        }
+        self.set_session(true);
+        self.show_feedback("Session mode: measurements stay on screen");
+    }
+
     /// Enters or leaves session mode. Leaving discards the annotations, the
     /// work in progress and the session's feedback message, which would
     /// otherwise outlive the session it was about.
@@ -820,6 +968,7 @@ impl RulerState {
             // annotation after re-entering the session.
             self.drag.clear();
             self.distance_anchor = None;
+            self.guide = None;
             self.feedback.clear();
         }
         self.cancel_hold();
@@ -973,7 +1122,8 @@ impl RulerState {
     /// Arms the image export, in a session with at least one annotation.
     /// Without an annotation, it says so instead. A half-placed distance is
     /// dropped: the armed export hides it, and a later Z would clear it
-    /// instead of undoing.
+    /// instead of undoing. The guide being placed is dropped too: the next
+    /// click is the export's.
     fn arm_export(&mut self) {
         if !self.session {
             return;
@@ -985,6 +1135,7 @@ impl RulerState {
         self.export_armed = true;
         self.export_drag.clear();
         self.distance_anchor = None;
+        self.cancel_guide();
     }
 
     /// Disarms the export when armed, and arms it otherwise, as Ctrl+Shift+C
@@ -1023,6 +1174,57 @@ impl RulerState {
     pub fn export_region(&mut self, rect: Rect) {
         self.push(Command::CopyImageAndQuit(rect));
         self.cancel_export();
+    }
+
+    // -------------------------------------------------------------- guides
+
+    /// G and the Guide button: starts placing a guide, vertical first, or,
+    /// while one is placed, turns it between vertical and horizontal.
+    ///
+    /// A guide is an annotation, so from quick mode this enters the session
+    /// first, which has nothing to discard then. Starting also disarms the
+    /// image export and drops a half-placed distance, as arming the export
+    /// does: the next click is the guide's. It ends a hold or prompt too.
+    pub fn start_or_turn_guide(&mut self) {
+        self.cancel_hold();
+        if let Some(guide) = &mut self.guide {
+            // The shell then snaps it again, on its new axis.
+            guide.orientation = guide.orientation.turned();
+            return;
+        }
+        self.enter_session();
+        self.cancel_export();
+        self.distance_anchor = None;
+        self.guide = Some(GuidePlacement {
+            orientation: Orientation::Vertical,
+            at: self.pointer,
+            snapped: false,
+        });
+    }
+
+    /// Places the guide being placed where its preview is, when that is on
+    /// `monitor`, the one clicked, and ends the placement. Does nothing when
+    /// no guide is being placed or its preview is elsewhere.
+    pub fn place_guide(&mut self, monitor: usize) {
+        let Some(guide) = self.guide else {
+            return;
+        };
+        let Some(at) = guide.at.filter(|at| at.monitor == monitor) else {
+            return;
+        };
+        self.guide = None;
+        self.add_annotation(Annotation {
+            at,
+            kind: AnnotationKind::Guide {
+                orientation: guide.orientation,
+            },
+        });
+    }
+
+    /// Stops placing a guide, placing nothing: Esc, a mode switch, leaving
+    /// the session or arming the image export.
+    pub fn cancel_guide(&mut self) {
+        self.guide = None;
     }
 
     // ------------------------------------------------------------ controls
@@ -1072,7 +1274,19 @@ impl RulerState {
         }
     }
 
-    /// Applies a scroll gesture to the current mode's primary control.
+    /// The dials the panel shows, in order, and the wheel drives the first
+    /// of: the current mode's, or [`GUIDE_CONTROLS`] while a guide is placed.
+    pub fn controls(&self) -> &'static [Control] {
+        if self.guide.is_some() {
+            GUIDE_CONTROLS
+        } else {
+            self.mode.controls()
+        }
+    }
+
+    /// Applies a scroll gesture to the first dial of [`Self::controls`]: the
+    /// current mode's primary control, or the snap distance while a guide is
+    /// placed.
     ///
     /// One wheel notch is one step, so the dial responds without having to aim
     /// at the panel. Only the first dial is reachable this way: the wheel has
@@ -1083,7 +1297,8 @@ impl RulerState {
         if notches == 0.0 {
             return;
         }
-        let control = self.mode.primary_control();
+        // `GUIDE_CONTROLS` and every mode's list have at least one dial.
+        let control = self.controls()[0];
         self.set_control_value(control, self.control_value(control) + notches);
     }
 
@@ -1406,7 +1621,6 @@ mod tests {
         s.add_annotation(Annotation::test_rect(12.0, 34.0, 100.0, 50.0));
         s.add_annotation(Annotation {
             at: point(5.0, 6.0),
-            mode: Mode::Distance,
             kind: AnnotationKind::Distance {
                 to_x: 105.0,
                 to_y: 6.0,
@@ -1441,7 +1655,6 @@ mod tests {
                 x: 5.0,
                 y: 6.0,
             },
-            mode: Mode::Distance,
             kind: AnnotationKind::Distance {
                 to_x: 105.0,
                 to_y: 6.0,
@@ -1482,7 +1695,6 @@ mod tests {
                 x: 5.0,
                 y: 6.0,
             },
-            mode: Mode::Distance,
             kind: AnnotationKind::Distance {
                 to_x: 5.0,
                 to_y: 56.0,
@@ -1510,7 +1722,6 @@ mod tests {
         let mut s = state();
         s.add_annotation(Annotation {
             at: point(3.0, 4.0),
-            mode: Mode::ColorPicker,
             kind: AnnotationKind::Color {
                 sample: Sample::from_rgb(230, 25, 94),
                 radius: 0.0,
@@ -2355,5 +2566,245 @@ mod tests {
 
         drag.clear();
         assert!(drag.rect().is_none());
+    }
+
+    // ---- guides --------------------------------------------------------
+
+    /// A session placing a guide, with the pointer at (100, 50) on monitor 0.
+    fn placing_guide() -> RulerState {
+        let mut s = state();
+        s.set_session(true);
+        s.pointer = Some(point(100.0, 50.0));
+        s.start_or_turn_guide();
+        s
+    }
+
+    fn guide_at(monitor: usize, x: f32, y: f32, orientation: Orientation) -> Annotation {
+        Annotation {
+            at: Point { monitor, x, y },
+            kind: AnnotationKind::Guide { orientation },
+        }
+    }
+
+    #[test]
+    fn g_starts_placing_a_vertical_guide() {
+        let s = placing_guide();
+        let guide = s.guide.expect("placing a guide");
+        assert_eq!(guide.orientation, Orientation::Vertical);
+    }
+
+    #[test]
+    fn placing_a_guide_keeps_the_mode() {
+        let mut s = state();
+        s.set_session(true);
+        s.set_mode(Mode::RectDrag);
+        s.start_or_turn_guide();
+        assert_eq!(s.mode, Mode::RectDrag);
+    }
+
+    #[test]
+    fn while_a_guide_is_placed_the_wheel_drives_the_snap_distance_in_every_mode() {
+        for mode in Mode::ALL {
+            let mut s = state();
+            s.set_session(true);
+            s.set_mode(mode);
+            s.start_or_turn_guide();
+            let (sensitivity, radius) = (s.sensitivity, s.color_radius);
+
+            s.adjust_by_wheel(3.0);
+            assert_eq!(s.snap_distance, DEFAULT_SNAP_DISTANCE + 3.0, "{mode:?}");
+            assert_eq!(s.sensitivity, sensitivity, "{mode:?}");
+            assert_eq!(s.color_radius, radius, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn while_a_guide_is_placed_the_panel_shows_the_guide_dials() {
+        let mut s = state();
+        s.set_session(true);
+        s.set_mode(Mode::ColorPicker);
+        s.start_or_turn_guide();
+        assert_eq!(s.controls(), GUIDE_CONTROLS);
+    }
+
+    #[test]
+    fn cancelling_the_guide_brings_back_the_mode_dials() {
+        let mut s = placing_guide();
+        s.cancel_guide();
+        assert_eq!(s.controls(), Mode::Crosshair.controls());
+    }
+
+    #[test]
+    fn placing_the_guide_brings_back_the_mode_dials() {
+        let mut s = placing_guide();
+        s.place_guide(0);
+        assert_eq!(s.controls(), Mode::Crosshair.controls());
+    }
+
+    #[test]
+    fn g_again_turns_the_guide_between_vertical_and_horizontal() {
+        let mut s = placing_guide();
+        s.start_or_turn_guide();
+        assert_eq!(s.guide.unwrap().orientation, Orientation::Horizontal);
+        s.start_or_turn_guide();
+        assert_eq!(s.guide.unwrap().orientation, Orientation::Vertical);
+    }
+
+    #[test]
+    fn g_in_quick_mode_turns_session_mode_on() {
+        let mut s = state();
+        s.start_or_turn_guide();
+        assert!(s.session);
+        assert!(s.guide.is_some());
+        assert_eq!(
+            s.feedback_message().as_deref(),
+            Some("Session mode: measurements stay on screen")
+        );
+    }
+
+    #[test]
+    fn starting_a_guide_drops_a_half_placed_distance() {
+        let mut s = state();
+        s.set_session(true);
+        s.set_mode(Mode::Distance);
+        s.distance_anchor = Some(point(1.0, 2.0));
+        s.start_or_turn_guide();
+        assert_eq!(s.distance_anchor, None);
+    }
+
+    #[test]
+    fn starting_a_guide_disarms_the_export() {
+        let mut s = session_with_work();
+        s.toggle_export();
+        s.start_or_turn_guide();
+        assert!(!s.export_armed);
+        assert!(s.guide.is_some());
+    }
+
+    #[test]
+    fn switching_mode_cancels_the_guide_placement() {
+        let mut s = placing_guide();
+        s.set_mode(Mode::Distance);
+        assert_eq!(s.guide, None);
+    }
+
+    #[test]
+    fn leaving_the_session_cancels_the_guide_placement() {
+        let mut s = placing_guide();
+        s.set_session(false);
+        assert_eq!(s.guide, None);
+    }
+
+    #[test]
+    fn arming_the_export_cancels_the_guide_placement() {
+        let mut s = placing_guide();
+        s.add_annotation(Annotation::test_rect(0.0, 0.0, 10.0, 10.0));
+        s.toggle_export();
+        assert!(s.export_armed);
+        assert_eq!(s.guide, None);
+    }
+
+    #[test]
+    fn a_click_places_the_guide_where_its_preview_is() {
+        let mut s = placing_guide();
+        s.place_guide(0);
+        assert_eq!(s.guide, None, "one guide per G");
+        assert_eq!(
+            s.annotations,
+            vec![guide_at(0, 100.0, 50.0, Orientation::Vertical)]
+        );
+    }
+
+    #[test]
+    fn a_click_on_another_monitor_than_the_preview_places_nothing() {
+        let mut s = placing_guide();
+        s.place_guide(1);
+        assert!(s.annotations.is_empty());
+        assert!(s.guide.is_some(), "still placing");
+    }
+
+    #[test]
+    fn a_guide_with_no_edge_in_range_follows_the_cursor() {
+        let mut s = placing_guide();
+        let guide = s.guide.as_mut().unwrap();
+        guide.follow(point(30.5, 40.5), None);
+        assert_eq!(guide.at, Some(point(30.5, 40.5)));
+        assert!(!guide.snapped);
+    }
+
+    #[test]
+    fn a_snapped_guide_moves_only_across_itself() {
+        let mut vertical = GuidePlacement {
+            orientation: Orientation::Vertical,
+            at: None,
+            snapped: false,
+        };
+        vertical.follow(point(30.5, 40.5), Some(33.0));
+        assert_eq!(vertical.at, Some(point(33.0, 40.5)));
+        assert!(vertical.snapped);
+
+        let mut horizontal = GuidePlacement {
+            orientation: Orientation::Horizontal,
+            ..vertical
+        };
+        horizontal.follow(point(30.5, 40.5), Some(42.0));
+        assert_eq!(horizontal.at, Some(point(30.5, 42.0)));
+    }
+
+    #[test]
+    fn undo_removes_a_placed_guide() {
+        let mut s = placing_guide();
+        s.place_guide(0);
+        assert!(s.undo());
+        assert!(s.annotations.is_empty());
+    }
+
+    #[test]
+    fn redo_puts_an_undone_guide_back() {
+        let mut s = placing_guide();
+        s.place_guide(0);
+        s.undo();
+        assert!(s.redo());
+        assert_eq!(
+            s.annotations,
+            vec![guide_at(0, 100.0, 50.0, Orientation::Vertical)]
+        );
+    }
+
+    #[test]
+    fn a_placed_guide_is_work_to_lose() {
+        let mut s = placing_guide();
+        s.place_guide(0);
+        s.request_destructive(Destructive::ToggleSession);
+        assert!(s.session, "leaving has to be held");
+        assert!(s.holding());
+    }
+
+    #[test]
+    fn guide_positions_print_to_at_most_one_decimal() {
+        assert_eq!(format_guide(Orientation::Vertical, 412.0), "x = 412");
+        assert_eq!(format_guide(Orientation::Horizontal, 230.5), "y = 230.5");
+        assert_eq!(format_guide(Orientation::Vertical, 412.04), "x = 412");
+    }
+
+    #[test]
+    fn markdown_export_lists_a_guide_by_its_position() {
+        let mut s = state();
+        s.add_annotation(guide_at(0, 412.0, 80.0, Orientation::Vertical));
+        s.add_annotation(guide_at(0, 12.0, 230.5, Orientation::Horizontal));
+        assert_eq!(
+            s.annotations_markdown(),
+            "- Vertical guide at x = 412 px\n- Horizontal guide at y = 230.5 px"
+        );
+    }
+
+    #[test]
+    fn markdown_export_names_the_monitor_of_a_guide_when_annotations_span_several() {
+        let mut s = state();
+        s.add_annotation(Annotation::test_rect(12.0, 34.0, 100.0, 50.0));
+        s.add_annotation(guide_at(1, 412.0, 80.0, Orientation::Vertical));
+        let markdown = s.annotations_markdown();
+        let lines: Vec<&str> = markdown.lines().collect();
+        assert_eq!(lines[1], "- Vertical guide at x = 412 px on monitor 2");
     }
 }

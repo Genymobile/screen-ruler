@@ -73,8 +73,9 @@ screen-ruler [--sensitivity N] [--threshold-low N --threshold-high N] [--debug-e
 | Drag | Select a rectangle (modes 2 and 4), then click or press `Enter` |
 | `Enter` | Copy the current selection and quit |
 | `Ctrl+C` | Copy the measurement and quit |
-| Mouse wheel | Adjust the active mode's control (sensitivity, snap distance, colour averaging) |
+| Mouse wheel | Adjust the active mode's control (sensitivity, snap distance, colour averaging); while a guide is being placed, the snap distance |
 | `Tab` | Toggle session mode (see below) |
+| `G`, or the guide button | Place a guide, in session mode, which this turns on (see below) |
 | `?` or `H` | Toggle the shortcut help |
 | `Esc` or `Q` | Quit |
 
@@ -88,6 +89,7 @@ Measurements stay on screen as annotations instead of being copied one at a time
 | Drag | Place a rectangle (modes 2 and 4) |
 | `Ctrl+C`, or the `MD` button | Copy all annotations as a Markdown list, then quit |
 | `Ctrl+Shift+C`, or the `IMG` button | Drag a region, or click a screen, to copy it as an image with its annotations, then quit. `Esc` cancels. Needs at least one annotation |
+| `G`, or the guide button | Place a guide: a line across the screen, which snaps onto the nearest edge running its way, within the snap distance. It starts vertical; `G` again turns it horizontal and back. A click places it, `Esc` cancels. Placing a guide keeps the current mode |
 | `Ctrl+Z` or `Z` | Undo the last annotation |
 | `Ctrl+Shift+Z` | Redo |
 | `Tab`, `Esc` or `SESSION` | Leave session mode; with annotations placed, hold for a second to discard them |
@@ -97,6 +99,8 @@ Measurements stay on screen as annotations instead of being copied one at a time
 While you hold one of these, a bar in the prompt fills. Let go before it is full and the annotations stay.
 
 The image is the screenshot taken at launch, with the placed annotations drawn on it. It has the screen's own pixels: a region 100 px wide on a 2x screen gives an image 200 px wide. A region can span screens: each screen gives its own part, and the gaps between screens that don't touch are transparent. At mixed scales on Wayland and macOS, the image takes the highest scale among the screens it covers, and the parts from lower-scale screens are enlarged to match. On X11 and Windows, the screens are laid out in physical pixels, so each screen's part keeps its own pixels and none is enlarged.
+
+A guide spans the screen it is placed on, and its label gives its position in that screen's logical pixels (`x = 412`), at the bottom of a vertical guide or the right end of a horizontal one. While you drag an image region across a guide, its label moves to the bottom or right edge of the region, so that it is in the image. A region too small to hold the label leaves it out: the label is hidden while you drag, and the image has the line only. In the Markdown list, a guide is a line such as `- Vertical guide at x = 412 px`.
 
 When the annotations span several monitors, each Markdown line names its monitor (`on monitor 2`). Monitors are numbered from 1 by their top edge, highest first, then left to right among those at the same height.
 
