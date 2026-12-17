@@ -1,3 +1,5 @@
+<img src="crates/ruler-app/assets/screen-ruler.svg" alt="The screen-ruler icon" width="96" align="right">
+
 # screen-ruler
 
 A smart, edge-detection-based screen ruler for Linux, Windows and macOS.
