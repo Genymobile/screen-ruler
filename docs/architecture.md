@@ -87,7 +87,8 @@ The Slint application, built as the `screen-ruler` binary.
 - `ui/theme.slint`: shared colours, sizes and fonts. Take them from here, do not hardcode them.
 - `build.rs`: embeds the icon in the Windows executable.
 - `assets/`: the icon as SVG (window icon and Linux desktop entry), as ICO (Windows), and
-  `make-ico.py`, which draws the ICO.
+  `make-ico.py`, which draws the ICO; and the PNG masks a guide's dashes are tiled from, with
+  `make-guide-masks.py`, which draws them.
 
 ## Coordinates and scales
 

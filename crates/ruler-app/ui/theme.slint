@@ -3,10 +3,11 @@
 
 export global Theme {
     out property <color> accent: #E6195E;
-    // Guides, in the Genymotion brand violet. Alone it has about 3:1
-    // contrast on black, so a guide is edged with the light outline, which
-    // keeps it visible on dark screens.
-    out property <color> guide: #5B3BD6;
+    // Guides, their labels and the brackets between them, in the accent.
+    // Guides are dashed, which tells them from the solid lines of the
+    // measurements, and edged with the light outline, which keeps them
+    // visible on dark screens.
+    out property <color> guide: self.accent;
     out property <color> guide-outline: #FFFFFF66;
     // The edit mode's highlight of the annotation a right-click would
     // remove: the brand violet, apart from the accent the marks are drawn

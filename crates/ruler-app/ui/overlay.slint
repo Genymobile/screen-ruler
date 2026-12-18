@@ -444,11 +444,16 @@ component Distance {
     }
 }
 
-// A guide: a line across the whole element through `position`, its x when
-// `vertical`, else its y. 1 px of the guide colour, edged on each side with a
-// light, semi-transparent 1 px outline, so that it shows on dark screens as
-// well as light ones. `label`, when set, shows in a chip `label-width` wide
-// with its top-left corner at label-x, label-y. The Rust side places it
+// A guide: a dashed line across the whole element through `position`, its x
+// when `vertical`, else its y. 1 px dashes of the guide colour, 8 px long with
+// 4 px gaps, each edged all round with a light, semi-transparent 1 px
+// outline, so that it shows on dark screens as well as light ones; the screen
+// shows through the gaps. Each layer is one tiled image of a single dash, a
+// mask the theme colours, rather than one element per dash. The masks are
+// PNGs (`assets/make-guide-masks.py`), not SVGs: a raster keeps its pixel
+// size, so the two layers tile with the same phase at every scale. `label`,
+// when set, shows in a chip of the guide colour, `label-width` wide, with its
+// top-left corner at label-x, label-y. The Rust side places it
 // (`guide_label_rect`): at the guide's far end, in the window or in the image
 // export's region, and with no text when it does not fit there or would
 // overlap the label of a guide placed before. Sized to the canvas.
@@ -460,22 +465,31 @@ component GuideLine {
     in property <length> label-y;
     in property <length> label-width;
 
-    Rectangle {
+    // Both masks are one 12 px period, centred in it, so that tiled over the
+    // same length the edges and the dashes line up.
+    Image {
         x: root.vertical ? root.position - 1px : 0;
         y: root.vertical ? 0 : root.position - 1px;
         width: root.vertical ? 3px : root.width;
         height: root.vertical ? root.height : 3px;
-        background: Theme.guide-outline;
+        source: root.vertical ? @image-url("../assets/guide-edge-vertical.png") : @image-url("../assets/guide-edge-horizontal.png");
+        vertical-tiling: root.vertical ? repeat : none;
+        horizontal-tiling: root.vertical ? none : repeat;
+        colorize: Theme.guide-outline;
     }
-    Rectangle {
+    Image {
         x: root.vertical ? root.position : 0;
         y: root.vertical ? 0 : root.position;
         width: root.vertical ? 1px : root.width;
         height: root.vertical ? root.height : 1px;
-        background: Theme.guide;
+        source: root.vertical ? @image-url("../assets/guide-dash-vertical.png") : @image-url("../assets/guide-dash-horizontal.png");
+        vertical-tiling: root.vertical ? repeat : none;
+        horizontal-tiling: root.vertical ? none : repeat;
+        colorize: Theme.guide;
     }
 
     Chip {
+        background: Theme.guide;
         text: root.label;
         width: root.label-width;
         anchor-x: root.label-x;
@@ -687,13 +701,19 @@ component Highlight {
         thickness: 2 * root.reach + 1px;
         ink: Theme.highlight;
     }
-    for side in [-1, 1]: Bar {
-        visible: root.mark.kind == MarkKind.guide;
+    if root.mark.kind == MarkKind.guide: Bar {
         horizontal: !root.mark.vertical;
         start: 0;
         span: root.mark.vertical ? root.height : root.width;
-        across: (root.mark.vertical ? root.mark.x : root.mark.y)
-            + (side < 0 ? -root.reach - 1px : root.reach + 1px);
+        across: (root.mark.vertical ? root.mark.x : root.mark.y) - root.reach - 1px;
+        thickness: 1px;
+        ink: Theme.highlight-outline;
+    }
+    if root.mark.kind == MarkKind.guide: Bar {
+        horizontal: !root.mark.vertical;
+        start: 0;
+        span: root.mark.vertical ? root.height : root.width;
+        across: (root.mark.vertical ? root.mark.x : root.mark.y) + root.reach + 1px;
         thickness: 1px;
         ink: Theme.highlight-outline;
     }
