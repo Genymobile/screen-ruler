@@ -20,8 +20,8 @@ use ruler_core::edges;
 use ruler_core::geometry::{Point, Rect};
 use ruler_core::state::{
     format_distance, format_guide, format_size, shows_delta_breakdown, Annotation, AnnotationKind,
-    Command, Control, Destructive, DragState, GuidePlacement, Mode, Orientation, RulerState,
-    HELP_FADE, MODE_COUNT,
+    Command, Control, Destructive, DragState, Guide, GuidePair, GuidePlacement, MeasuredTo, Mode,
+    Orientation, RulerState, HELP_FADE, MODE_COUNT,
 };
 use slint::platform::Key;
 use slint::winit_030::WinitWindowAccessor;
@@ -172,11 +172,6 @@ impl App {
         self.state.pointer = Some(Point { monitor, x, y });
         self.state.active_monitor = monitor;
         self.refresh_derived();
-        if self.state.drag.active {
-            if let Some(point) = self.placement() {
-                self.state.drag.end = (point.x, point.y);
-            }
-        }
         // Unsnapped, and possibly outside the window, onto other screens:
         // the window keeps getting the moves of a press made on it.
         if self.state.export_drag.active {
@@ -187,12 +182,17 @@ impl App {
 
     /// Recomputes what the current mode derives from the pointer: the
     /// snapped point and the container under it, and where the guide being
-    /// placed would land.
+    /// placed would land, and the free corner of a rectangle being dragged,
+    /// which follows the snapped point. Called whenever one of these may
+    /// change without a pointer move too: a dial, a new edge map, the
+    /// guides, Shift.
     fn refresh_derived(&mut self) {
         let Some(pointer) = self.state.pointer else {
             return;
         };
         let surface = &self.surfaces[pointer.monitor];
+        let guides = self.state.guides();
+        let measured_to = self.state.measured_to();
         if let Some(guide) = &mut self.state.guide {
             let snapped = surface.snap_guide(
                 guide.orientation,
@@ -206,7 +206,10 @@ impl App {
             .state
             .mode
             .snaps()
-            .then(|| surface.snap(pointer.x, pointer.y, self.state.snap_distance))
+            .then(|| {
+                let radius = self.state.snap_distance;
+                surface.snap(pointer.x, pointer.y, radius, &guides, measured_to)
+            })
             .flatten()
             .map(|(x, y)| Point {
                 monitor: pointer.monitor,
@@ -232,6 +235,7 @@ impl App {
                 sample,
             )
         });
+        self.state.drag.follow(self.placement());
     }
 
     /// Where something placed now would land: the snapped point when the
@@ -267,7 +271,7 @@ impl App {
                     .placement()
                     .filter(|p| p.monitor == monitor)
                     .map_or((x, y), |p| (p.x, p.y));
-                self.state.drag = DragState::pressed(monitor, start, (x, y));
+                self.state.start_drag(monitor, start, (x, y));
                 self.render();
             }
             // Both act on the release.
@@ -289,6 +293,8 @@ impl App {
             PressTarget::Click if click => self.click(monitor, x, y),
             PressTarget::Guide | PressTarget::Click => {}
         }
+        // A guide placed under the pointer snaps it at once.
+        self.refresh_derived();
         self.process_commands();
         self.render();
     }
@@ -383,7 +389,7 @@ impl App {
         }
         match self.state.mode {
             Mode::Crosshair => {
-                let size = self.surfaces[monitor].rays_at(x, y).map(|r| r.size());
+                let size = self.rays_at(monitor, x, y).map(|r| r.size());
                 self.state.copy_and_quit(size);
             }
             Mode::Container | Mode::ColorPicker => self.state.copy_and_quit(None),
@@ -391,7 +397,10 @@ impl App {
                 // The second point: measure to it and go.
                 Some(anchor) if anchor.monitor == monitor => self.state.copy_and_quit(None),
                 // The first point, or a new start on another monitor.
-                _ => self.state.distance_anchor = self.placement().filter(|p| p.monitor == monitor),
+                _ => {
+                    let anchor = self.placement().filter(|p| p.monitor == monitor);
+                    self.state.set_distance_anchor(anchor);
+                }
             },
             Mode::RectDrag | Mode::ShrinkToFit => {}
         }
@@ -402,12 +411,13 @@ impl App {
     fn session_click(&mut self, monitor: usize, x: f32, y: f32) {
         match self.state.mode {
             Mode::Crosshair => {
-                if let Some(rays) = self.surfaces[monitor].rays_at(x, y) {
+                if let Some(rays) = self.rays_at(monitor, x, y) {
                     let kind = AnnotationKind::Crosshair {
                         north: y - rays.north,
                         south: y + rays.south,
                         west: x - rays.west,
                         east: x + rays.east,
+                        measured_to: self.state.measured_to(),
                     };
                     self.place(Point { monitor, x, y }, kind);
                 }
@@ -437,16 +447,17 @@ impl App {
                             // stays, so that B can be placed again.
                             self.state.show_feedback("Point B is on point A");
                         } else {
-                            self.state.distance_anchor = None;
                             let kind = AnnotationKind::Distance {
                                 to_x: b.x,
                                 to_y: b.y,
+                                measured_to: self.state.distance_measured_to(),
                             };
+                            self.state.distance_anchor = None;
                             self.place(a, kind);
                         }
                     }
                     // The first point, or a new start on another monitor.
-                    _ => self.state.distance_anchor = b,
+                    _ => self.state.set_distance_anchor(b),
                 }
             }
             // Placed when the drag is released, in `finish_drag`.
@@ -473,6 +484,9 @@ impl App {
             width: rect.width,
             height: rect.height,
             mode: self.state.mode,
+            // Guides only for a rectangle dragged with Shift held at both
+            // corners; a container or a shrunk one is found on the edges.
+            measured_to: self.state.rect_measured_to(),
         };
         self.place(at, kind);
     }
@@ -537,11 +551,33 @@ impl App {
         result
     }
 
-    /// Ends a discard's hold without confirming it: a key or the SESSION
-    /// button was let go, or the window lost the focus, and with it the
-    /// release it would have reported.
+    /// Ends a discard's hold without confirming it: the SESSION button was
+    /// let go.
     fn release_destructive(&mut self) {
         self.state.release_destructive();
+        self.render();
+    }
+
+    /// A key went up, `text` as Slint reports it.
+    ///
+    /// Any release ends a hold, not only the held key's: a release can
+    /// report other text than its press (Shift+Tab gives Backtab, and the
+    /// case or layout can change in between). Only Shift's own release ends
+    /// guides only, so that letting go of C after Ctrl+Shift+C, with Shift
+    /// still down, does not.
+    fn key_released(&mut self, text: &str) {
+        self.state.release_destructive();
+        if is_shift(text) && self.state.release_guides_only() {
+            self.refresh_derived();
+        }
+        self.render();
+    }
+
+    /// The window lost the focus, and with it the releases of the keys held
+    /// down, which go elsewhere: ends a hold, and guides only.
+    fn focus_lost(&mut self) {
+        self.state.focus_lost();
+        self.refresh_derived();
         self.render();
     }
 
@@ -656,6 +692,15 @@ impl App {
     /// Returns whether the key was handled.
     fn key(&mut self, text: &str, ctrl: bool, shift: bool, repeat: bool) -> bool {
         let is = |key: Key| text == SharedString::from(key).as_str();
+        if is_shift(text) {
+            // Measures to guides only while held, in a session. Its repeats
+            // change nothing.
+            if self.state.hold_guides_only() {
+                self.refresh_derived();
+                self.render();
+            }
+            return self.state.session;
+        }
         let digit = text.parse::<usize>().ok().filter(|_| text.len() == 1);
         let quits = !ctrl && text.eq_ignore_ascii_case("q");
         // With Ctrl held, C can arrive as its control character U+0003.
@@ -715,6 +760,8 @@ impl App {
             } else if !self.undo() {
                 self.state.show_feedback("Nothing to undo");
             }
+            // An undone or redone guide moves what snaps.
+            self.refresh_derived();
             true
         } else if is(Key::Return) {
             if self.state.mode.is_rect_selection() {
@@ -937,8 +984,15 @@ impl App {
         if self.state.mode != Mode::Crosshair || self.hovered != Some(point.monitor) {
             return None;
         }
-        let rays = self.surfaces[point.monitor].rays_at(point.x, point.y)?;
+        let rays = self.rays_at(point.monitor, point.x, point.y)?;
         Some((point, rays))
+    }
+
+    /// The crosshair's rays at a point of `monitor`, stopped at the edges and
+    /// guides, or at the guides only while Shift is held.
+    fn rays_at(&self, monitor: usize, x: f32, y: f32) -> Option<LogicalRays> {
+        let guides = self.state.guides();
+        self.surfaces[monitor].rays_at(x, y, &guides, self.state.measured_to())
     }
 
     /// What `monitor`'s window should show right now.
@@ -989,7 +1043,9 @@ impl App {
             return live;
         }
 
-        let analysing = hovered && self.surfaces[monitor].edges.is_none();
+        // Measuring to guides only needs no edges, so it never waits for them.
+        let guides_only = self.state.measured_to() == MeasuredTo::GuidesOnly;
+        let analysing = hovered && self.surfaces[monitor].edges.is_none() && !guides_only;
         if analysing && self.state.mode.needs_edges() {
             if let Some(p) = pointer {
                 live.chip = Some(("Detecting edges…".to_string(), p.x, p.y));
@@ -1062,12 +1118,17 @@ impl App {
                 .filter(|p| p.monitor == monitor)
                 .map(|p| (p.x, p.y));
         }
-        // Until the first analysis lands nothing snaps; say so, unless a
+        // Until the first analysis lands no edge snaps; say so, unless a
         // measurement in progress already has the chip.
         if analysing && self.state.mode.snaps() && live.chip.is_none() {
             if let Some(p) = pointer {
                 live.chip = Some(("Detecting edges…".to_string(), p.x, p.y));
             }
+        }
+        // Where the other hints go, as it is a state held like the guide
+        // being placed: the chip stays the measurement, which is copied.
+        if guides_only && monitor == self.state.active_monitor && live.hint.is_none() {
+            live.hint = Some(GUIDES_ONLY_HINT);
         }
         live
     }
@@ -1089,6 +1150,8 @@ impl App {
             self.state.help_visible = false;
             self.state.help_auto_hide_at = None;
         }
+        let pairs = self.state.guide_pairs();
+        let guides = self.state.guides();
         let prompt = self.state.destructive_prompt().unwrap_or_default();
         let progress = self.state.hold_progress(Instant::now());
         let feedback = self.state.feedback_message().unwrap_or_default();
@@ -1187,14 +1250,33 @@ impl App {
             window.set_guide_tooltip(guide_tooltip(self.state.guide).into());
             if let Some(screen) = self.window_rect(monitor) {
                 let region = self.export_region_on(monitor);
+                let placed = self
+                    .state
+                    .annotations
+                    .iter()
+                    .filter(|a| a.at.monitor == monitor)
+                    .map(|a| annotation_mark(a, screen, region));
+                // Drawn with the annotations, so the image export has them.
+                let part = export_part(screen, region);
+                let shown: Vec<GuidePair> = pairs
+                    .iter()
+                    .filter(|pair| pair.monitor == monitor && shows_bracket(pair, part))
+                    .copied()
+                    .collect();
+                let own_guides: Vec<Guide> = guides
+                    .iter()
+                    .filter(|guide| guide.monitor == monitor)
+                    .copied()
+                    .collect();
+                let frame = part.unwrap_or(screen);
+                let places = lay_out_brackets(&shown, &own_guides, frame, ChipFont::of(window));
+                let brackets = shown
+                    .iter()
+                    .zip(places)
+                    .filter_map(|(pair, place)| place.map(|place| bracket_mark(pair, place)));
                 sync(
                     &self.annotation_models[monitor],
-                    self.state
-                        .annotations
-                        .iter()
-                        .filter(|a| a.at.monitor == monitor)
-                        .map(|a| annotation_mark(a, screen, region))
-                        .collect(),
+                    placed.chain(brackets).collect(),
                 );
             }
             window.set_prompt_text(prompt.into());
@@ -1461,18 +1543,21 @@ fn wire(window: &Overlay, monitor: usize) {
         with_app(|app| handled = app.key(&text, ctrl, shift, repeat));
         handled
     });
-    // Any release ends a hold, not only the held key's: a release can
-    // report other text than its press (Shift+Tab gives Backtab, and the
-    // case or layout can change in between).
-    window.on_key_released(|| with_app(App::release_destructive));
-    // A release made after the window lost the focus goes elsewhere.
-    window.on_focus_lost(|| with_app(App::release_destructive));
+    window.on_key_released(|text| with_app(|app| app.key_released(&text)));
+    window.on_focus_lost(|| with_app(App::focus_lost));
     // A close request (Alt+F4, or the window manager) quits, for every
     // monitor at once, rather than closing this one window.
     window.window().on_close_requested(|| {
         with_app(App::close_requested);
         slint::CloseRequestResponse::KeepWindowShown
     });
+}
+
+/// Whether `text`, a key as Slint reports it, is either Shift key.
+fn is_shift(text: &str) -> bool {
+    [Key::Shift, Key::ShiftR]
+        .into_iter()
+        .any(|key| text == SharedString::from(key).as_str())
 }
 
 /// Logs the details of a clipboard copy to stderr, and returns the message
@@ -1582,8 +1667,11 @@ fn help_lines(mode: Mode, session: bool) -> Vec<SharedString> {
                 .into(),
         );
     }
+    lines.push(guide.into());
+    if session {
+        lines.push("Hold Shift — measure to guides only, ignoring detected edges".into());
+    }
     lines.extend([
-        guide.into(),
         undo_or_session.into(),
         "Wheel — adjust the first slider: the snap distance while placing a guide".into(),
         "? or H — toggle this help (hover it to hide it)".into(),
@@ -1613,6 +1701,7 @@ fn annotation_mark(annotation: &Annotation, screen: Rect, region: Option<Rect>) 
             south,
             west,
             east,
+            ..
         } => {
             mark.kind = MarkKind::Crosshair;
             mark.text = annotation.measurement_text().into();
@@ -1635,7 +1724,7 @@ fn annotation_mark(annotation: &Annotation, screen: Rect, region: Option<Rect>) 
             mark.radius = *radius;
             mark.swatch = swatch(sample);
         }
-        AnnotationKind::Distance { to_x, to_y } => {
+        AnnotationKind::Distance { to_x, to_y, .. } => {
             let distance = DistanceMark::between((x, y), (*to_x, *to_y));
             mark.kind = MarkKind::Distance;
             mark.text = annotation.measurement_text().into();
@@ -1652,6 +1741,7 @@ fn annotation_mark(annotation: &Annotation, screen: Rect, region: Option<Rect>) 
             mark.text = annotation.measurement_text().into();
             mark.vertical = *orientation == Orientation::Vertical;
             (mark.chip_x, mark.chip_y) = label.anchor;
+            (mark.chip_offset_x, mark.chip_offset_y) = (GUIDE_LABEL_OFFSET, GUIDE_LABEL_OFFSET);
             mark.frame_x = label.frame.x;
             mark.frame_y = label.frame.y;
             mark.frame_width = label.frame.width;
@@ -1701,9 +1791,7 @@ fn guide_label(
         Orientation::Vertical => frame.x <= position && position < frame.x + frame.width,
         Orientation::Horizontal => frame.y <= position && position < frame.y + frame.height,
     };
-    let frame = region
-        .and_then(|region| overlap(region, screen))
-        .filter(|frame| frame.width >= 1.0 && frame.height >= 1.0)
+    let frame = export_part(screen, region)
         .filter(crosses)
         .unwrap_or(screen);
     let anchor = match orientation {
@@ -1711,6 +1799,269 @@ fn guide_label(
         Orientation::Horizontal => (frame.x + frame.width, position),
     };
     GuideLabel { anchor, frame }
+}
+
+/// The part of the image export's `region` on the window, `screen`, while a
+/// region is dragged. A region under a pixel on a side is a click, which
+/// exports the whole screen, so it has no part.
+fn export_part(screen: Rect, region: Option<Rect>) -> Option<Rect> {
+    region
+        .and_then(|region| overlap(region, screen))
+        .filter(|part| part.width >= 1.0 && part.height >= 1.0)
+}
+
+// ------------------------------------------------------------- brackets
+
+/// How far a guide's label sits from its guide and from the frame's far
+/// edge: `GuideLine`'s chip offset, passed to it through the mark, so that
+/// the brackets clear the labels exactly.
+const GUIDE_LABEL_OFFSET: f32 = 6.0;
+
+/// Room a bracket's chip keeps from what it must not touch: the guides, the
+/// guide labels and the other chips.
+const BRACKET_GAP: f32 = 6.0;
+
+/// The chip font, as Slint measures it (`chip-advance` and the other probes
+/// in `overlay.slint`). Chips are monospace, so the brackets can be laid out
+/// here, where all of them are known at once.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ChipFont {
+    /// The width of one character.
+    advance: f32,
+    /// A chip's width beyond its text.
+    padding: f32,
+    height: f32,
+    /// Kept between a chip and the edges of what it is drawn in.
+    margin: f32,
+}
+
+impl ChipFont {
+    /// What `window` measures.
+    fn of(window: &Overlay) -> ChipFont {
+        ChipFont {
+            advance: window.get_chip_advance(),
+            padding: window.get_chip_padding(),
+            height: window.get_chip_height(),
+            margin: window.get_chip_margin(),
+        }
+    }
+
+    /// The width of a chip showing `text`.
+    fn width(&self, text: &str) -> f32 {
+        text.chars().count() as f32 * self.advance + self.padding
+    }
+}
+
+/// Whether the bracket of `pair` shows in the window. Outside an image
+/// export it always does. In a dragged export, whose part on the window is
+/// `part`, it does only when both its guides are in that part, so that the
+/// image never holds a distance to a guide it does not show.
+fn shows_bracket(pair: &GuidePair, part: Option<Rect>) -> bool {
+    let Some(part) = part else {
+        return true;
+    };
+    let (start, length) = match pair.orientation {
+        Orientation::Vertical => (part.x, part.width),
+        Orientation::Horizontal => (part.y, part.height),
+    };
+    start <= pair.from && pair.to < start + length
+}
+
+/// Where a bracket is drawn, in its window's logical px.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct BracketPlace {
+    /// The line's own coordinate: a y between vertical guides, an x between
+    /// horizontal ones.
+    line: f32,
+    /// The chip's top-left corner.
+    chip: (f32, f32),
+    chip_width: f32,
+}
+
+/// One bracket's chip, while [`lay_out_brackets`] places it: along the
+/// guides' axis (x between vertical guides, y between horizontal ones) and
+/// across it.
+struct BracketChip {
+    /// Where the chip starts along the axis, and its length there.
+    start: f32,
+    length: f32,
+    /// Its thickness across the axis.
+    thickness: f32,
+    /// What the bracket covers along the axis: its line and its chip.
+    hull: (f32, f32),
+}
+
+/// Lays out the brackets of `pairs`, all on one window, inside `frame`, the
+/// window or the image export's part of it. `guides` are the window's, whose
+/// labels the brackets clear. Returns where each pair's bracket goes, or
+/// `None` for one that does not fit the frame.
+///
+/// The rule, for the vertical pairs and the horizontal ones apart:
+/// - A chip sits in the middle of its line when it fits between the two
+///   guides. Otherwise it goes just past the second guide, or, with no room
+///   there, just before the first.
+/// - The brackets go in rows near the frame's far edge (the bottom for
+///   vertical guides, the right for horizontal ones), the first row just
+///   clear of the guides' labels there, the next ones further in. Each goes
+///   in the first row where it overlaps nothing, its line and chip taken
+///   together, so no two chips overlap.
+/// - A bracket whose row or chip does not fit the frame is not shown.
+fn lay_out_brackets(
+    pairs: &[GuidePair],
+    guides: &[Guide],
+    frame: Rect,
+    font: ChipFont,
+) -> Vec<Option<BracketPlace>> {
+    let mut places = vec![None; pairs.len()];
+    for orientation in [Orientation::Vertical, Orientation::Horizontal] {
+        let vertical = orientation == Orientation::Vertical;
+        // The frame along the axis, and across it from its far edge.
+        let (along_start, along_end, far, depth) = if vertical {
+            let bottom = frame.y + frame.height;
+            (frame.x, frame.x + frame.width, bottom, frame.height)
+        } else {
+            let right = frame.x + frame.width;
+            (frame.y, frame.y + frame.height, right, frame.width)
+        };
+        // How deep the guides' labels reach in from the far edge.
+        let labels = if vertical {
+            font.height
+        } else {
+            guides
+                .iter()
+                .filter(|g| g.orientation == orientation)
+                .map(|g| font.width(&format_guide(orientation, g.position)))
+                .fold(0.0, f32::max)
+        };
+
+        let mut chips: Vec<(usize, BracketChip)> = pairs
+            .iter()
+            .enumerate()
+            .filter(|(_, pair)| pair.orientation == orientation)
+            .filter_map(|(index, pair)| {
+                let width = font.width(&format_distance(pair.distance()));
+                let (length, thickness) = if vertical {
+                    (width, font.height)
+                } else {
+                    (font.height, width)
+                };
+                let (from, to) = (pair.from, pair.to);
+                let room = (along_start + font.margin, along_end - font.margin);
+                let start = chip_start((from, to), length, room)?;
+                let hull = (from.min(start), to.max(start + length));
+                Some((
+                    index,
+                    BracketChip {
+                        start,
+                        length,
+                        thickness,
+                        hull,
+                    },
+                ))
+            })
+            .collect();
+
+        chips.sort_by(|a, b| a.1.hull.0.total_cmp(&b.1.hull.0));
+        let hulls: Vec<(f32, f32)> = chips.iter().map(|(_, chip)| chip.hull).collect();
+        let row_of = first_fit_rows(&hulls);
+        // Each row is as thick as its thickest chip, and starts that much
+        // further in than the one before it, past the gap.
+        let mut thicknesses = vec![0.0_f32; row_of.iter().max().map_or(0, |row| row + 1)];
+        for ((_, chip), &row) in chips.iter().zip(&row_of) {
+            thicknesses[row] = thicknesses[row].max(chip.thickness);
+        }
+        let mut inset = GUIDE_LABEL_OFFSET + labels + BRACKET_GAP;
+        let mut insets = Vec::with_capacity(thicknesses.len());
+        for thickness in &thicknesses {
+            insets.push(inset);
+            inset += thickness + BRACKET_GAP;
+        }
+
+        for ((index, chip), row) in chips.iter().zip(row_of) {
+            let (inset, thickness) = (insets[row], thicknesses[row]);
+            if inset + thickness + font.margin > depth {
+                continue;
+            }
+            let line = far - inset - thickness / 2.0;
+            let across = line - chip.thickness / 2.0;
+            places[*index] = Some(BracketPlace {
+                line,
+                chip: if vertical {
+                    (chip.start, across)
+                } else {
+                    (across, chip.start)
+                },
+                chip_width: if vertical {
+                    chip.length
+                } else {
+                    chip.thickness
+                },
+            });
+        }
+    }
+    places
+}
+
+/// Where a bracket's chip, `length` long along the axis, starts between
+/// guides at `from` and `to`, kept inside `room`: in the middle when it fits
+/// between them, else just past the second guide, else just before the
+/// first. With room on neither side, in the middle again, moved into the
+/// room. `None` when the chip is longer than the room.
+fn chip_start((from, to): (f32, f32), length: f32, room: (f32, f32)) -> Option<f32> {
+    let middle = (from + to - length) / 2.0;
+    if length + 2.0 * BRACKET_GAP <= to - from {
+        Some(middle)
+    } else if to + BRACKET_GAP + length <= room.1 {
+        Some(to + BRACKET_GAP)
+    } else if from - BRACKET_GAP - length >= room.0 {
+        Some(from - BRACKET_GAP - length)
+    } else if length <= room.1 - room.0 {
+        Some(middle.clamp(room.0, room.1 - length))
+    } else {
+        None
+    }
+}
+
+/// The row of each bracket covering `hulls` along the axis, given in order
+/// of their start: the first row where it overlaps no bracket already
+/// there. Brackets that only touch, as two sharing a guide do, share a row.
+fn first_fit_rows(hulls: &[(f32, f32)]) -> Vec<usize> {
+    // Where each row's last bracket ends.
+    let mut ends: Vec<f32> = Vec::new();
+    hulls
+        .iter()
+        .map(|&(start, end)| {
+            let row = ends
+                .iter()
+                .position(|&row_end| row_end <= start)
+                .unwrap_or_else(|| {
+                    ends.push(f32::NEG_INFINITY);
+                    ends.len() - 1
+                });
+            ends[row] = end;
+            row
+        })
+        .collect()
+}
+
+/// The bracket of `pair` as its window draws it, at `place`.
+fn bracket_mark(pair: &GuidePair, place: BracketPlace) -> AnnotationMark {
+    let vertical = pair.orientation == Orientation::Vertical;
+    let mut mark = AnnotationMark {
+        kind: MarkKind::Bracket,
+        vertical,
+        text: format_distance(pair.distance()).into(),
+        chip_x: place.chip.0,
+        chip_y: place.chip.1,
+        width: place.chip_width,
+        ..AnnotationMark::default()
+    };
+    if vertical {
+        (mark.x, mark.bx, mark.y) = (pair.from, pair.to, place.line);
+    } else {
+        (mark.y, mark.by, mark.x) = (pair.from, pair.to, place.line);
+    }
+    mark
 }
 
 /// The part of `a` inside `b`, two rects on one window, or `None` when they
@@ -1778,6 +2129,9 @@ impl Default for Live {
         }
     }
 }
+
+/// The bottom hint while Shift is held in a mode it changes.
+const GUIDES_ONLY_HINT: &str = "Shift held: measuring to guides only, detected edges ignored";
 
 /// The chip's usual place: just below and right of its anchor.
 const CHIP_OFFSET: (f32, f32) = (14.0, 4.0);
@@ -1887,6 +2241,7 @@ mod tests {
                 south: 80.0,
                 west: 60.0,
                 east: 150.0,
+                measured_to: MeasuredTo::EdgesAndGuides,
             },
         };
         let mark = annotation_mark(&annotation, SCREEN, None);
@@ -1904,6 +2259,7 @@ mod tests {
             kind: AnnotationKind::Distance {
                 to_x: 100.0,
                 to_y: 0.0,
+                measured_to: MeasuredTo::EdgesAndGuides,
             },
         };
         let mark = annotation_mark(&annotation, SCREEN, None);
@@ -1921,6 +2277,7 @@ mod tests {
             kind: AnnotationKind::Distance {
                 to_x: 100.0,
                 to_y: 50.0,
+                measured_to: MeasuredTo::EdgesAndGuides,
             },
         };
         let mark = annotation_mark(&annotation, SCREEN, None);
@@ -1944,6 +2301,7 @@ mod tests {
                 width: 100.0,
                 height: 50.0,
                 mode: Mode::RectDrag,
+                measured_to: MeasuredTo::EdgesAndGuides,
             },
         };
         let mark = annotation_mark(&annotation, SCREEN, None);
@@ -2375,6 +2733,267 @@ mod tests {
         assert_eq!(
             DistanceMark::between((5.0, 5.0), (5.0, 5.0)).chip_offset,
             CHIP_OFFSET
+        );
+    }
+
+    #[test]
+    fn either_shift_key_is_shift() {
+        assert!(is_shift(&SharedString::from(Key::Shift)));
+        assert!(is_shift(&SharedString::from(Key::ShiftR)));
+    }
+
+    #[test]
+    fn a_letter_typed_with_shift_is_not_shift() {
+        assert!(!is_shift("S"));
+        assert!(!is_shift(&SharedString::from(Key::Control)));
+    }
+
+    #[test]
+    fn the_session_help_says_shift_measures_to_guides_only() {
+        let session = help_lines(Mode::Crosshair, true);
+        assert!(
+            session.iter().any(|l| l.starts_with("Hold Shift")),
+            "{session:?}"
+        );
+    }
+
+    #[test]
+    fn the_quick_help_does_not_offer_guides_only() {
+        let quick = help_lines(Mode::Crosshair, false);
+        assert!(!quick.iter().any(|l| l.contains("Hold Shift")), "{quick:?}");
+    }
+
+    // ---- brackets ------------------------------------------------------
+
+    /// A chip font with round sizes: a chip of n characters is 8n + 18 px
+    /// wide and 29 px high.
+    const FONT: ChipFont = ChipFont {
+        advance: 8.0,
+        padding: 18.0,
+        height: 29.0,
+        margin: 2.0,
+    };
+
+    /// The pairs of neighbouring guides of `orientation` at `positions`, in
+    /// order, on monitor 0.
+    fn pairs_at(orientation: Orientation, positions: &[f32]) -> Vec<GuidePair> {
+        positions
+            .windows(2)
+            .map(|w| GuidePair {
+                monitor: 0,
+                orientation,
+                from: w[0],
+                to: w[1],
+            })
+            .collect()
+    }
+
+    fn guides_at(orientation: Orientation, positions: &[f32]) -> Vec<Guide> {
+        positions
+            .iter()
+            .map(|&position| Guide {
+                monitor: 0,
+                orientation,
+                position,
+            })
+            .collect()
+    }
+
+    /// The one bracket between vertical guides at `from` and `to`, laid out
+    /// in `frame`.
+    fn vertical_bracket(from: f32, to: f32, frame: Rect) -> Option<BracketPlace> {
+        let pairs = pairs_at(Orientation::Vertical, &[from, to]);
+        let guides = guides_at(Orientation::Vertical, &[from, to]);
+        lay_out_brackets(&pairs, &guides, frame, FONT)[0]
+    }
+
+    /// The chip of `place`, as a rect.
+    fn chip_rect(place: BracketPlace) -> Rect {
+        rect(place.chip.0, place.chip.1, place.chip_width, FONT.height)
+    }
+
+    #[test]
+    fn outside_an_image_export_every_bracket_shows() {
+        let pair = pairs_at(Orientation::Vertical, &[40.0, 412.0])[0];
+        assert!(shows_bracket(&pair, None));
+    }
+
+    #[test]
+    fn a_bracket_with_both_guides_inside_the_export_region_shows() {
+        let pair = pairs_at(Orientation::Vertical, &[340.0, 412.0])[0];
+        assert!(shows_bracket(&pair, Some(rect(300.0, 100.0, 400.0, 200.0))));
+    }
+
+    #[test]
+    fn a_bracket_with_one_guide_outside_the_export_region_is_hidden() {
+        let pair = pairs_at(Orientation::Vertical, &[40.0, 412.0])[0];
+        assert!(!shows_bracket(
+            &pair,
+            Some(rect(300.0, 100.0, 400.0, 200.0))
+        ));
+    }
+
+    #[test]
+    fn a_bracket_whose_guides_are_both_outside_the_export_region_is_hidden() {
+        // The gap between them crosses the region, but neither guide is in it.
+        let pair = pairs_at(Orientation::Vertical, &[200.0, 800.0])[0];
+        assert!(!shows_bracket(
+            &pair,
+            Some(rect(300.0, 100.0, 400.0, 200.0))
+        ));
+    }
+
+    #[test]
+    fn a_bracket_with_both_guides_inside_the_export_region_moves_into_it() {
+        let region = rect(300.0, 100.0, 400.0, 200.0);
+        let place = vertical_bracket(340.0, 600.0, region).expect("fits");
+        let chip = chip_rect(place);
+        assert!(overlap(chip, region) == Some(chip), "{chip:?}");
+    }
+
+    #[test]
+    fn a_click_sized_export_region_has_no_part_of_the_window() {
+        let click = rect(411.8, 100.0, 0.5, 0.5);
+        assert_eq!(export_part(SCREEN, Some(click)), None);
+    }
+
+    #[test]
+    fn a_chip_that_fits_between_its_guides_sits_in_the_middle_of_its_line() {
+        // "372 px" is 66 px wide.
+        let place = vertical_bracket(40.0, 412.0, SCREEN).expect("fits");
+        assert_eq!(place.chip.0, 193.0);
+        assert_eq!(place.chip.1 + FONT.height / 2.0, place.line);
+    }
+
+    #[test]
+    fn the_first_row_of_brackets_clears_the_vertical_guides_labels() {
+        // The labels reach 6 + 29 px up from the bottom; then the gap.
+        let place = vertical_bracket(40.0, 412.0, SCREEN).expect("fits");
+        assert_eq!(place.chip.1 + FONT.height, 1080.0 - 6.0 - 29.0 - 6.0);
+    }
+
+    #[test]
+    fn the_first_row_of_brackets_clears_the_widest_horizontal_guide_label() {
+        // "y = 1000.5" is 98 px wide, the widest of the three labels. Both
+        // chips share a row, the widest of them reaching its edge.
+        let positions = [0.0, 52.0, 1000.5];
+        let pairs = pairs_at(Orientation::Horizontal, &positions);
+        let guides = guides_at(Orientation::Horizontal, &positions);
+        let rights: Vec<f32> = lay_out_brackets(&pairs, &guides, SCREEN, FONT)
+            .iter()
+            .map(|place| place.map(|p| p.chip.0 + p.chip_width).expect("fits"))
+            .collect();
+        let edge = 1920.0 - 6.0 - 98.0 - 6.0;
+        assert!(rights.iter().all(|&right| right <= edge), "{rights:?}");
+        assert_eq!(rights.iter().copied().fold(0.0, f32::max), edge);
+    }
+
+    #[test]
+    fn a_chip_too_wide_for_its_gap_goes_just_past_the_second_guide() {
+        // "40 px" is 58 px wide, more than the 40 px gap holds.
+        let place = vertical_bracket(100.0, 140.0, SCREEN).expect("fits");
+        assert_eq!(place.chip.0, 146.0);
+    }
+
+    #[test]
+    fn with_no_room_past_the_second_guide_a_chip_goes_just_before_the_first() {
+        let place = vertical_bracket(1850.0, 1890.0, SCREEN).expect("fits");
+        assert_eq!(place.chip.0 + place.chip_width, 1844.0);
+    }
+
+    #[test]
+    fn on_a_40_px_grid_of_vertical_guides_every_chip_shows_and_none_overlap() {
+        let positions: Vec<f32> = (0..=10).map(|i| 100.0 + 40.0 * i as f32).collect();
+        let pairs = pairs_at(Orientation::Vertical, &positions);
+        let guides = guides_at(Orientation::Vertical, &positions);
+        let places = lay_out_brackets(&pairs, &guides, SCREEN, FONT);
+        let chips: Vec<Rect> = places
+            .iter()
+            .map(|place| chip_rect(place.expect("shown")))
+            .collect();
+        for (i, a) in chips.iter().enumerate() {
+            for b in &chips[i + 1..] {
+                assert_eq!(overlap(*a, *b), None, "{a:?} and {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn close_horizontal_guides_get_chips_that_do_not_overlap() {
+        let positions = [100.0, 110.0, 120.0, 130.0];
+        let pairs = pairs_at(Orientation::Horizontal, &positions);
+        let guides = guides_at(Orientation::Horizontal, &positions);
+        let places = lay_out_brackets(&pairs, &guides, SCREEN, FONT);
+        let chips: Vec<Rect> = places
+            .iter()
+            .map(|place| chip_rect(place.expect("shown")))
+            .collect();
+        for (i, a) in chips.iter().enumerate() {
+            for b in &chips[i + 1..] {
+                assert_eq!(overlap(*a, *b), None, "{a:?} and {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn brackets_that_only_touch_share_a_row() {
+        assert_eq!(first_fit_rows(&[(0.0, 40.0), (40.0, 80.0)]), vec![0, 0]);
+    }
+
+    #[test]
+    fn a_bracket_overlapping_the_row_before_takes_the_next_row_and_frees_it() {
+        let hulls = [(0.0, 104.0), (40.0, 144.0), (104.0, 160.0)];
+        assert_eq!(first_fit_rows(&hulls), vec![0, 1, 0]);
+    }
+
+    #[test]
+    fn a_bracket_whose_row_does_not_fit_the_frame_is_not_shown() {
+        // 6 + 29 + 6 px for the labels, then 29 px of chip: 70 px, and more.
+        let place = vertical_bracket(340.0, 600.0, rect(300.0, 100.0, 400.0, 60.0));
+        assert_eq!(place, None);
+    }
+
+    #[test]
+    fn a_bracket_mark_carries_its_distance_line_and_chip() {
+        let pair = pairs_at(Orientation::Vertical, &[40.0, 412.5])[0];
+        let place = BracketPlace {
+            line: 1000.0,
+            chip: (190.0, 985.5),
+            chip_width: 74.0,
+        };
+        let mark = bracket_mark(&pair, place);
+        assert_eq!(mark.kind, MarkKind::Bracket);
+        assert!(mark.vertical);
+        assert_eq!((mark.x, mark.bx, mark.y), (40.0, 412.5, 1000.0));
+        assert_eq!((mark.chip_x, mark.chip_y, mark.width), (190.0, 985.5, 74.0));
+        assert_eq!(mark.text, "372.5 px");
+    }
+
+    #[test]
+    fn a_bracket_between_horizontal_guides_runs_in_y_with_its_line_at_an_x() {
+        let pair = pairs_at(Orientation::Horizontal, &[52.0, 100.0])[0];
+        let place = BracketPlace {
+            line: 1800.0,
+            chip: (1771.0, 61.5),
+            chip_width: 58.0,
+        };
+        let mark = bracket_mark(&pair, place);
+        assert!(!mark.vertical);
+        assert_eq!((mark.y, mark.by, mark.x), (52.0, 100.0, 1800.0));
+    }
+
+    #[test]
+    fn a_placed_guide_label_is_set_off_by_the_offset_the_brackets_clear() {
+        let guide = Annotation {
+            at: at(412.0, 80.0),
+            kind: AnnotationKind::Guide {
+                orientation: Orientation::Vertical,
+            },
+        };
+        let mark = annotation_mark(&guide, SCREEN, None);
+        assert_eq!(
+            (mark.chip_offset_x, mark.chip_offset_y),
+            (GUIDE_LABEL_OFFSET, GUIDE_LABEL_OFFSET)
         );
     }
 }

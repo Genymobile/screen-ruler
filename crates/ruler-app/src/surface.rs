@@ -2,6 +2,11 @@
 //! analysis has finished for it, with the conversions between the window's
 //! logical pixels (where the pointer and all drawing live) and the capture's
 //! image pixels (where the edge map lives).
+//!
+//! Guides take part in measuring here too, as edges do: rays stop at them and
+//! snapping catches them. They are in logical px, so they are compared with
+//! the rays and snaps once these are back in logical px, and never go
+//! through the image px of the edge map.
 
 use std::sync::Arc;
 
@@ -12,9 +17,10 @@ use ruler_core::edges::EdgeMap;
 use ruler_core::geometry::{scale_from_widths, MonitorGeometry, Rect};
 use ruler_core::measure::{self, PixelRect};
 use ruler_core::regions::RegionMap;
-use ruler_core::state::Orientation;
+use ruler_core::state::{Guide, MeasuredTo, Orientation};
 
-/// Crosshair ray lengths from the cursor to the nearest edge, logical px.
+/// Crosshair ray lengths from the cursor to the nearest edge or guide,
+/// logical px.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LogicalRays {
     pub north: f32,
@@ -75,17 +81,35 @@ impl Surface {
         )
     }
 
-    /// Rays from a logical point to the nearest edge in each direction, or
-    /// `None` while the edge map is not ready.
+    /// Rays from a logical point to what `measured_to` stops them at in each
+    /// direction: the nearest edge or guide, or the nearest guide only, or
+    /// else the screen's boundary. `guides` may hold other monitors' guides,
+    /// which are left out.
+    ///
+    /// `None` while the edge map is not ready, unless measuring to guides
+    /// only, which needs no edge map: rays that ignored the edges not found
+    /// yet would be a silently wrong measurement.
     ///
     /// Each ray ends on its edge's boundary (see `ruler_core::boundary`), so
     /// the span is exact whichever pixel of the edge the map marked. A
     /// boundary can sit inside the cursor's own pixel; that ray is then empty
     /// rather than pointing backwards.
-    pub fn rays_at(&self, x: f32, y: f32) -> Option<LogicalRays> {
-        let edges = self.edges.as_ref()?;
-        let (px, py) = self.logical_to_pixel(x, y);
-        let bounds = self.logical_bounds(measure::measure_around(edges, &self.image, px, py));
+    pub fn rays_at(
+        &self,
+        x: f32,
+        y: f32,
+        guides: &[Guide],
+        measured_to: MeasuredTo,
+    ) -> Option<LogicalRays> {
+        let bounds = match measured_to {
+            MeasuredTo::EdgesAndGuides => {
+                let edges = self.edges.as_ref()?;
+                let (px, py) = self.logical_to_pixel(x, y);
+                self.logical_bounds(measure::measure_around(edges, &self.image, px, py))
+            }
+            MeasuredTo::GuidesOnly => self.screen_bounds(),
+        };
+        let bounds = self.stop_at_guides(bounds, x, y, guides);
         Some(LogicalRays {
             north: (y - bounds.top).max(0.0),
             south: (bounds.bottom - y).max(0.0),
@@ -93,20 +117,112 @@ impl Surface {
             east: (bounds.right - x).max(0.0),
         })
     }
+
+    /// `bounds` around a logical point, moved in onto the nearest of this
+    /// monitor's guides on each side that has one nearer. A guide through
+    /// the point itself stops neither side, as an edge under the cursor does
+    /// not.
+    fn stop_at_guides(&self, mut bounds: Bounds, x: f32, y: f32, guides: &[Guide]) -> Bounds {
+        for guide in guides.iter().filter(|g| g.monitor == self.monitor) {
+            let p = guide.position;
+            match guide.orientation {
+                Orientation::Vertical if p < x => bounds.left = bounds.left.max(p),
+                Orientation::Vertical if p > x => bounds.right = bounds.right.min(p),
+                Orientation::Horizontal if p < y => bounds.top = bounds.top.max(p),
+                Orientation::Horizontal if p > y => bounds.bottom = bounds.bottom.min(p),
+                _ => {}
+            }
+        }
+        bounds
+    }
+
+    /// The whole monitor, as logical bounds: where a ray that meets nothing
+    /// ends.
+    fn screen_bounds(&self) -> Bounds {
+        self.logical_bounds(Bounds {
+            left: 0.0,
+            top: 0.0,
+            right: self.image.width() as f32,
+            bottom: self.image.height() as f32,
+        })
+    }
 }
 
 impl Surface {
-    /// Pulls a logical point onto nearby edges within `radius` logical px.
+    /// Pulls a logical point onto what `measured_to` snaps to within
+    /// `radius` logical px: nearby edges and this monitor's guides, or its
+    /// guides only. `guides` may hold other monitors' guides, which are left
+    /// out.
     ///
-    /// `None` when nothing was in range (or the edge map is not ready), so an
-    /// unmoved point is never mistaken for a snapped one. Each axis snaps on
-    /// its own, which is what makes dragging onto a UI border predictable.
-    pub fn snap(&self, x: f32, y: f32, radius: f32) -> Option<(f32, f32)> {
-        let edges = self.edges.as_ref()?;
-        let (radius, band) = self.snap_reach(radius)?;
+    /// `None` when nothing was in range, so an unmoved point is never
+    /// mistaken for a snapped one. Each axis snaps on its own, which is what
+    /// makes dragging onto a UI border predictable, and on each the nearer
+    /// of an edge and a guide wins ([`nearer`]). Edges snap only once the
+    /// edge map is ready; guides need none.
+    pub fn snap(
+        &self,
+        x: f32,
+        y: f32,
+        radius: f32,
+        guides: &[Guide],
+        measured_to: MeasuredTo,
+    ) -> Option<(f32, f32)> {
+        if radius <= 0.0 {
+            return None;
+        }
+        let (edge_x, edge_y) = match measured_to {
+            MeasuredTo::EdgesAndGuides => self.snap_to_edges(x, y, radius),
+            MeasuredTo::GuidesOnly => (None, None),
+        };
+        let guide_x = self.nearest_guide(Orientation::Vertical, x, radius, guides);
+        let guide_y = self.nearest_guide(Orientation::Horizontal, y, radius, guides);
+        let snap_x = nearer(x, guide_x, edge_x);
+        let snap_y = nearer(y, guide_y, edge_y);
+        if snap_x.is_none() && snap_y.is_none() {
+            return None;
+        }
+        Some((snap_x.unwrap_or(x), snap_y.unwrap_or(y)))
+    }
+
+    /// The edge x snaps onto near a logical point, and the one y snaps onto,
+    /// within `radius` logical px, each `None` when there is none in range or
+    /// the edge map is not ready.
+    fn snap_to_edges(&self, x: f32, y: f32, radius: f32) -> (Option<f32>, Option<f32>) {
+        let Some(edges) = self.edges.as_ref() else {
+            return (None, None);
+        };
+        let Some((radius, band)) = self.snap_reach(radius) else {
+            return (None, None);
+        };
         let (ix, iy) = self.geometry.logical_to_image(x, y);
-        let (sx, sy) = measure::snap_to_boundary(edges, &self.image, ix, iy, radius, band)?;
-        Some(self.geometry.image_to_logical(sx, sy))
+        let Some((sx, sy)) =
+            measure::snap_axes_to_boundary(edges, &self.image, ix, iy, radius, band)
+        else {
+            return (None, None);
+        };
+        (
+            sx.map(|sx| self.geometry.image_to_logical(sx, iy).0),
+            sy.map(|sy| self.geometry.image_to_logical(ix, sy).1),
+        )
+    }
+
+    /// The position of this monitor's guide of `orientation` nearest to
+    /// `from`, a logical x for a vertical guide or y for a horizontal one,
+    /// within `radius`.
+    fn nearest_guide(
+        &self,
+        orientation: Orientation,
+        from: f32,
+        radius: f32,
+        guides: &[Guide],
+    ) -> Option<f32> {
+        let away = |position: f32| (position - from).abs();
+        guides
+            .iter()
+            .filter(|g| g.monitor == self.monitor && g.orientation == orientation)
+            .map(|g| g.position)
+            .filter(|&position| away(position) <= radius)
+            .min_by(|a, b| away(*a).total_cmp(&away(*b)))
     }
 
     /// Where a guide through a logical point snaps, within `radius` logical
@@ -218,9 +334,22 @@ impl Surface {
     }
 }
 
+/// The nearer to `from` of a guide and an edge one axis snaps onto. At the
+/// same distance, the guide, which was placed on purpose.
+fn nearer(from: f32, guide: Option<f32>, edge: Option<f32>) -> Option<f32> {
+    let away = |position: f32| (position - from).abs();
+    match (guide, edge) {
+        (Some(guide), Some(edge)) if away(edge) < away(guide) => Some(edge),
+        (guide, edge) => guide.or(edge),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const EDGES: MeasuredTo = MeasuredTo::EdgesAndGuides;
+    const GUIDES: MeasuredTo = MeasuredTo::GuidesOnly;
 
     fn surface(width: u32, height: u32, scale: f32) -> Surface {
         Surface::new(
@@ -238,7 +367,7 @@ mod tests {
 
     #[test]
     fn rays_wait_for_the_edge_map() {
-        assert_eq!(surface(10, 10, 1.0).rays_at(5.0, 5.0), None);
+        assert_eq!(surface(10, 10, 1.0).rays_at(5.0, 5.0, &[], EDGES), None);
     }
 
     #[test]
@@ -252,7 +381,7 @@ mod tests {
         }
         s.edges = EdgeMap::new(20, 20, edges);
 
-        let rays = s.rays_at(5.0, 5.0).expect("edge map present");
+        let rays = s.rays_at(5.0, 5.0, &[], EDGES).expect("edge map present");
         assert_eq!(rays.east, 4.0);
     }
 
@@ -284,17 +413,25 @@ mod tests {
     #[test]
     fn snapping_pulls_onto_an_edge_within_the_radius() {
         let s = with_column(surface(40, 40, 1.0), 20);
-        let (x, y) = s.snap(17.0, 10.0, 5.0).expect("edge in range");
+        let (x, y) = s.snap(17.0, 10.0, 5.0, &[], EDGES).expect("edge in range");
         assert_eq!((x, y), (20.0, 10.0), "snaps in x, keeps y");
-        assert_eq!(s.snap(10.0, 10.0, 5.0), None, "edge out of range");
-        assert_eq!(s.snap(19.0, 10.0, 0.0), None, "a zero radius never snaps");
+        assert_eq!(
+            s.snap(10.0, 10.0, 5.0, &[], EDGES),
+            None,
+            "edge out of range"
+        );
+        assert_eq!(
+            s.snap(19.0, 10.0, 0.0, &[], EDGES),
+            None,
+            "a zero radius never snaps"
+        );
     }
 
     #[test]
     fn the_snap_radius_is_logical() {
         // At 2x, 5 logical px reach 10 image px: an edge 8 image px away.
         let s = with_column(surface(40, 40, 2.0), 20);
-        let (x, _) = s.snap(6.0, 5.0, 5.0).expect("edge in range");
+        let (x, _) = s.snap(6.0, 5.0, 5.0, &[], EDGES).expect("edge in range");
         assert_eq!(x, 10.0);
     }
 
@@ -386,7 +523,7 @@ mod tests {
     fn every_tool_measures_a_fractional_box_exactly() {
         let s = fractional_box();
 
-        let (w, h) = s.rays_at(100.0, 70.0).expect("analysed").size();
+        let (w, h) = s.rays_at(100.0, 70.0, &[], EDGES).expect("analysed").size();
         assert!(near(w, 137.0) && near(h, 89.0), "crosshair {w} x {h}");
 
         let c = s.container_at(100.0, 70.0).expect("a container");
@@ -407,11 +544,149 @@ mod tests {
         assert!(near(r.width, 137.0) && near(r.height, 89.0), "shrink {r:?}");
 
         // Corner to corner, as a drag does: both corners snap onto the box.
-        let (ax, ay) = s.snap(42.0, 32.0, 10.0).expect("near the corner");
-        let (bx, by) = s.snap(175.0, 117.0, 10.0).expect("near the corner");
+        let (ax, ay) = s
+            .snap(42.0, 32.0, 10.0, &[], EDGES)
+            .expect("near the corner");
+        let (bx, by) = s
+            .snap(175.0, 117.0, 10.0, &[], EDGES)
+            .expect("near the corner");
         assert!(
             near(bx - ax, 137.0) && near(by - ay, 89.0),
             "snapped {ax},{ay} -> {bx},{by}"
         );
+    }
+
+    // ---- guides --------------------------------------------------------
+
+    fn guide(monitor: usize, orientation: Orientation, position: f32) -> Guide {
+        Guide {
+            monitor,
+            orientation,
+            position,
+        }
+    }
+
+    /// A 2x capture, 20 logical px wide, with a vertical edge at logical
+    /// x = 16 (image column 32).
+    fn edge_at_16() -> Surface {
+        with_column(surface(40, 40, 2.0), 32)
+    }
+
+    #[test]
+    fn a_ray_stops_at_a_guide_nearer_than_the_edge() {
+        let guides = [guide(0, Orientation::Vertical, 12.5)];
+        let rays = edge_at_16().rays_at(5.0, 5.0, &guides, EDGES).unwrap();
+        assert_eq!(rays.east, 7.5);
+    }
+
+    #[test]
+    fn an_edge_nearer_than_the_guide_still_stops_the_ray() {
+        let guides = [guide(0, Orientation::Vertical, 18.0)];
+        let rays = edge_at_16().rays_at(5.0, 5.0, &guides, EDGES).unwrap();
+        assert_eq!(rays.east, 11.0);
+    }
+
+    #[test]
+    fn a_ray_stops_at_guides_on_every_side() {
+        let guides = [
+            guide(0, Orientation::Vertical, 2.0),
+            guide(0, Orientation::Horizontal, 1.5),
+            guide(0, Orientation::Horizontal, 9.0),
+        ];
+        let rays = edge_at_16().rays_at(5.0, 5.0, &guides, EDGES).unwrap();
+        assert_eq!((rays.west, rays.north, rays.south), (3.0, 3.5, 4.0));
+    }
+
+    #[test]
+    fn a_guide_on_another_monitor_does_not_stop_a_ray() {
+        let guides = [guide(1, Orientation::Vertical, 12.5)];
+        let rays = edge_at_16().rays_at(5.0, 5.0, &guides, EDGES).unwrap();
+        assert_eq!(rays.east, 11.0);
+    }
+
+    #[test]
+    fn a_guide_through_the_cursor_stops_neither_ray() {
+        let guides = [guide(0, Orientation::Vertical, 5.0)];
+        let rays = edge_at_16().rays_at(5.0, 5.0, &guides, EDGES).unwrap();
+        assert_eq!((rays.west, rays.east), (5.0, 11.0));
+    }
+
+    #[test]
+    fn with_guides_only_a_ray_passes_the_edge_to_the_guide() {
+        let guides = [guide(0, Orientation::Vertical, 18.0)];
+        let rays = edge_at_16().rays_at(5.0, 5.0, &guides, GUIDES).unwrap();
+        assert_eq!(rays.east, 13.0);
+    }
+
+    #[test]
+    fn with_guides_only_and_no_guide_a_ray_reaches_the_screen_boundary() {
+        let rays = edge_at_16().rays_at(5.0, 5.0, &[], GUIDES).unwrap();
+        assert_eq!((rays.west, rays.east), (5.0, 15.0));
+        assert_eq!((rays.north, rays.south), (5.0, 15.0));
+    }
+
+    #[test]
+    fn with_guides_only_rays_do_not_wait_for_the_edge_map() {
+        let guides = [guide(0, Orientation::Vertical, 8.0)];
+        let rays = surface(40, 40, 2.0).rays_at(5.0, 5.0, &guides, GUIDES);
+        assert_eq!(rays.map(|r| r.east), Some(3.0));
+    }
+
+    #[test]
+    fn snapping_catches_a_guide_within_the_radius() {
+        let guides = [guide(0, Orientation::Vertical, 3.5)];
+        let snapped = surface(40, 40, 2.0).snap(6.0, 5.0, 3.0, &guides, EDGES);
+        assert_eq!(snapped, Some((3.5, 5.0)));
+    }
+
+    #[test]
+    fn snapping_ignores_a_guide_out_of_range() {
+        let guides = [guide(0, Orientation::Vertical, 3.5)];
+        let snapped = surface(40, 40, 2.0).snap(6.0, 5.0, 2.0, &guides, EDGES);
+        assert_eq!(snapped, None);
+    }
+
+    #[test]
+    fn snapping_catches_a_guide_along_its_own_axis_only() {
+        // A horizontal guide at y = 6 pulls y, never x, however near x is.
+        let guides = [guide(0, Orientation::Horizontal, 6.0)];
+        let snapped = surface(40, 40, 2.0).snap(6.5, 5.0, 3.0, &guides, EDGES);
+        assert_eq!(snapped, Some((6.5, 6.0)));
+    }
+
+    #[test]
+    fn snapping_ignores_a_guide_on_another_monitor() {
+        let guides = [guide(1, Orientation::Vertical, 5.5)];
+        let snapped = surface(40, 40, 2.0).snap(6.0, 5.0, 3.0, &guides, EDGES);
+        assert_eq!(snapped, None);
+    }
+
+    #[test]
+    fn snapping_takes_an_edge_nearer_than_the_guide() {
+        let guides = [guide(0, Orientation::Vertical, 12.0)];
+        let snapped = edge_at_16().snap(15.0, 5.0, 4.0, &guides, EDGES);
+        assert_eq!(snapped, Some((16.0, 5.0)));
+    }
+
+    #[test]
+    fn snapping_takes_a_guide_nearer_than_the_edge() {
+        let guides = [guide(0, Orientation::Vertical, 14.5)];
+        let snapped = edge_at_16().snap(14.0, 5.0, 4.0, &guides, EDGES);
+        assert_eq!(snapped, Some((14.5, 5.0)));
+    }
+
+    #[test]
+    fn at_the_same_distance_snapping_prefers_the_guide_to_the_edge() {
+        let guides = [guide(0, Orientation::Vertical, 12.0)];
+        let snapped = edge_at_16().snap(14.0, 5.0, 4.0, &guides, EDGES);
+        assert_eq!(snapped, Some((12.0, 5.0)));
+    }
+
+    #[test]
+    fn with_guides_only_snapping_ignores_edges() {
+        let s = edge_at_16();
+        assert_eq!(s.snap(15.0, 5.0, 4.0, &[], GUIDES), None);
+        let guides = [guide(0, Orientation::Vertical, 12.0)];
+        assert_eq!(s.snap(15.0, 5.0, 4.0, &guides, GUIDES), Some((12.0, 5.0)));
     }
 }

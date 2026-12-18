@@ -90,6 +90,7 @@ Measurements stay on screen as annotations instead of being copied one at a time
 | `Ctrl+C`, or the `MD` button | Copy all annotations as a Markdown list, then quit |
 | `Ctrl+Shift+C`, or the `IMG` button | Drag a region, or click a screen, to copy it as an image with its annotations, then quit. `Esc` cancels. Needs at least one annotation |
 | `G`, or the guide button | Place a guide: a line across the screen, which snaps onto the nearest edge running its way, within the snap distance. It starts vertical; `G` again turns it horizontal and back. A click places it, `Esc` cancels. Placing a guide keeps the current mode |
+| Hold `Shift` | Measure to guides only: crosshair rays and snapping ignore detected edges and stop only at guides, or at the screen's edge. A hint at the bottom shows while it is on |
 | `Ctrl+Z` or `Z` | Undo the last annotation |
 | `Ctrl+Shift+Z` | Redo |
 | `Tab`, `Esc` or `SESSION` | Leave session mode; with annotations placed, hold for a second to discard them |
@@ -101,6 +102,10 @@ While you hold one of these, a bar in the prompt fills. Let go before it is full
 The image is the screenshot taken at launch, with the placed annotations drawn on it. It has the screen's own pixels: a region 100 px wide on a 2x screen gives an image 200 px wide. A region can span screens: each screen gives its own part, and the gaps between screens that don't touch are transparent. At mixed scales on Wayland and macOS, the image takes the highest scale among the screens it covers, and the parts from lower-scale screens are enlarged to match. On X11 and Windows, the screens are laid out in physical pixels, so each screen's part keeps its own pixels and none is enlarged.
 
 A guide spans the screen it is placed on, and its label gives its position in that screen's logical pixels (`x = 412`), at the bottom of a vertical guide or the right end of a horizontal one. While you drag an image region across a guide, its label moves to the bottom or right edge of the region, so that it is in the image. A region too small to hold the label leaves it out: the label is hidden while you drag, and the image has the line only. In the Markdown list, a guide is a line such as `- Vertical guide at x = 412 px`.
+
+A guide is an edge you placed. Crosshair rays stop at the first edge or guide they meet, and dragging a rectangle or placing a point snaps onto a guide within the snap distance as onto an edge: a vertical guide pulls x, a horizontal one y. Container detection and shrink-to-fit keep to the detected edges. Hold `Shift` to measure to guides only, for instance the distance between the two guides around the cursor; it changes nothing in container detection, shrink-to-fit and the colour picker. A measurement whose every point was taken with `Shift` held (a crosshair's click, both corners of a rectangle, both points of a distance) ends with `(guides only)` in the Markdown list, such as `- Crosshair @ (60, 30): 372 × 48 px (guides only)`.
+
+Between two neighbouring parallel guides on a screen, a bracket in the guide colour shows the distance between them, near the guides' labels. When its distance does not fit between the two guides, it is written just outside them, and brackets that would overlap are set further in, in rows. In an image region, a bracket shows only when both its guides are in the region and it fits there: it then moves into the region; otherwise the image leaves it out. Brackets are listed after the annotations in the Markdown, such as `- 372 px between vertical guides at x = 40 and x = 412`.
 
 When the annotations span several monitors, each Markdown line names its monitor (`on monitor 2`). Monitors are numbered from 1 by their top edge, highest first, then left to right among those at the same height.
 

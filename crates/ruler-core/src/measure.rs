@@ -231,6 +231,22 @@ pub fn snap_to_boundary(
     radius: u32,
     band: u32,
 ) -> Option<(f32, f32)> {
+    let (snapped_x, snapped_y) = snap_axes_to_boundary(edges, image, x, y, radius, band)?;
+    Some((snapped_x.unwrap_or(x), snapped_y.unwrap_or(y)))
+}
+
+/// [`snap_to_boundary`], telling the axes apart: the boundary x snaps onto,
+/// if any, and the one y snaps onto. For a caller that weighs each axis
+/// against other candidates, as the app does guides. `None` when neither
+/// axis snaps.
+pub fn snap_axes_to_boundary(
+    edges: &EdgeMap,
+    image: &RgbaImage,
+    x: f32,
+    y: f32,
+    radius: u32,
+    band: u32,
+) -> Option<(Option<f32>, Option<f32>)> {
     let AxisSnaps {
         pixel: (px, py),
         x: sx,
@@ -238,7 +254,7 @@ pub fn snap_to_boundary(
     } = snap_axes_at(edges, x, y, radius, band)?;
     let snapped_x = sx.map(|sx| boundary::approach(image, Axis::Horizontal, py, px, sx));
     let snapped_y = sy.map(|sy| boundary::approach(image, Axis::Vertical, px, py, sy));
-    Some((snapped_x.unwrap_or(x), snapped_y.unwrap_or(y)))
+    Some((snapped_x, snapped_y))
 }
 
 /// [`snap_to_boundary`] on one axis only, for a line that spans the other:
@@ -1009,6 +1025,15 @@ mod tests {
         let x = snap_line_to_boundary(&edges, &image, 37.5, 50.5, Axis::Horizontal, 6, 1)
             .expect("edge in range");
         assert!(close(x, 40.3), "{x}");
+    }
+
+    #[test]
+    fn each_axis_reports_its_own_boundary() {
+        // Left of the box, only the vertical edge at x = 40 is in range.
+        let image = corner_box();
+        let edges = canny(&image);
+        let axes = snap_axes_to_boundary(&edges, &image, 37.5, 70.5, 6, 1);
+        assert_eq!(axes, Some((Some(40.0), None)));
     }
 
     #[test]
