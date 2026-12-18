@@ -1250,12 +1250,8 @@ impl App {
             window.set_guide_tooltip(guide_tooltip(self.state.guide).into());
             if let Some(screen) = self.window_rect(monitor) {
                 let region = self.export_region_on(monitor);
-                let placed = self
-                    .state
-                    .annotations
-                    .iter()
-                    .filter(|a| a.at.monitor == monitor)
-                    .map(|a| annotation_mark(a, screen, region));
+                let font = ChipFont::of(window);
+                let placed = placed_marks(&self.state.annotations, monitor, screen, region, font);
                 // Drawn with the annotations, so the image export has them.
                 let part = export_part(screen, region);
                 let shown: Vec<GuidePair> = pairs
@@ -1269,14 +1265,14 @@ impl App {
                     .copied()
                     .collect();
                 let frame = part.unwrap_or(screen);
-                let places = lay_out_brackets(&shown, &own_guides, frame, ChipFont::of(window));
+                let places = lay_out_brackets(&shown, &own_guides, frame, font);
                 let brackets = shown
                     .iter()
                     .zip(places)
                     .filter_map(|(pair, place)| place.map(|place| bracket_mark(pair, place)));
                 sync(
                     &self.annotation_models[monitor],
-                    placed.chain(brackets).collect(),
+                    placed.into_iter().chain(brackets).collect(),
                 );
             }
             window.set_prompt_text(prompt.into());
@@ -1680,11 +1676,106 @@ fn help_lines(mode: Mode, session: bool) -> Vec<SharedString> {
     lines
 }
 
+/// The placed annotations on `monitor`, as its window draws them, in the
+/// order they were placed. A guide's label that would overlap the label of a
+/// guide placed before it, of either orientation, is left out, so that the
+/// labels stay readable: the guide still shows, and the Markdown still
+/// lists it. A label left out, or not shown at all, hides no other. Undo and
+/// redo change which labels show, as they change the order.
+///
+/// `screen`, `region` and `font` are as for [`annotation_mark`], so the
+/// rule holds in an image export too, where labels move into the region.
+fn placed_marks(
+    annotations: &[Annotation],
+    monitor: usize,
+    screen: Rect,
+    region: Option<Rect>,
+    font: ChipFont,
+) -> Vec<AnnotationMark> {
+    let mut shown_labels: Vec<Rect> = Vec::new();
+    annotations
+        .iter()
+        .filter(|a| a.at.monitor == monitor)
+        .map(|annotation| {
+            let mut mark = annotation_mark(annotation, screen, region, font);
+            if mark.kind == MarkKind::Guide && !mark.text.is_empty() {
+                // The label as `GuideLine` draws it.
+                let label = Rect {
+                    monitor,
+                    x: mark.chip_x,
+                    y: mark.chip_y,
+                    width: mark.width,
+                    height: font.height,
+                };
+                if shown_labels
+                    .iter()
+                    .any(|&other| overlap(label, other).is_some())
+                {
+                    // `GuideLine` shows no label for an empty text.
+                    mark.text = SharedString::new();
+                } else {
+                    shown_labels.push(label);
+                }
+            }
+            mark
+        })
+        .collect()
+}
+
+/// Where a guide's label showing `text` is drawn, in its window's logical
+/// px: [`GUIDE_LABEL_OFFSET`] past its anchor, flipped to the anchor's other
+/// side when it would go past the frame, then kept the chip margin inside
+/// it. `None` when the label, with its margins, is too big for the frame: in
+/// an export region too small to hold it, it would cover the content and be
+/// cut off in the image, so the image leaves it out. The window always holds
+/// it.
+///
+/// The only placement of guide labels: `GuideLine` (`overlay.slint`) draws
+/// the chip at this corner and width as they are.
+fn guide_label_rect(label: GuideLabel, text: &str, font: ChipFont) -> Option<Rect> {
+    let GuideLabel { anchor, frame } = label;
+    let (width, height) = (font.width(text), font.height);
+    let fits =
+        width + 2.0 * font.margin <= frame.width && height + 2.0 * font.margin <= frame.height;
+    if !fits {
+        return None;
+    }
+    let x = chip_axis(anchor.0 - frame.x, width, frame.width, font.margin);
+    let y = chip_axis(anchor.1 - frame.y, height, frame.height, font.margin);
+    Some(Rect {
+        x: frame.x + x,
+        y: frame.y + y,
+        width,
+        height,
+        ..frame
+    })
+}
+
+/// One axis of [`guide_label_rect`], in a frame starting at 0 and `frame`
+/// long: [`GUIDE_LABEL_OFFSET`] past its `anchor`, flipped to the anchor's
+/// other side when it would go past the frame, then kept `margin` inside.
+fn chip_axis(anchor: f32, length: f32, frame: f32, margin: f32) -> f32 {
+    let desired = anchor + GUIDE_LABEL_OFFSET;
+    let flipped = if desired + length + margin > frame {
+        anchor - GUIDE_LABEL_OFFSET - length
+    } else {
+        desired
+    };
+    flipped.min(frame - length - margin).max(margin)
+}
+
 /// A placed annotation as its window draws it: the same marks and chip
 /// as the live measurement it was placed from. `screen` is the whole window
 /// and `region` the image export's region on it, if any, both in its logical
-/// px, which place a guide's label (see [`guide_label`]).
-fn annotation_mark(annotation: &Annotation, screen: Rect, region: Option<Rect>) -> AnnotationMark {
+/// px, and `font` the chip font: they place a guide's label (see
+/// [`guide_label`] and [`guide_label_rect`]), whose text is left empty when
+/// it does not fit.
+fn annotation_mark(
+    annotation: &Annotation,
+    screen: Rect,
+    region: Option<Rect>,
+    font: ChipFont,
+) -> AnnotationMark {
     let (x, y) = (annotation.at.x, annotation.at.y);
     let mut mark = AnnotationMark {
         x,
@@ -1736,16 +1827,15 @@ fn annotation_mark(annotation: &Annotation, screen: Rect, region: Option<Rect>) 
             (mark.chip_offset_x, mark.chip_offset_y) = distance.chip_offset;
         }
         AnnotationKind::Guide { orientation } => {
-            let label = guide_label(annotation.at, *orientation, screen, region);
             mark.kind = MarkKind::Guide;
-            mark.text = annotation.measurement_text().into();
             mark.vertical = *orientation == Orientation::Vertical;
-            (mark.chip_x, mark.chip_y) = label.anchor;
-            (mark.chip_offset_x, mark.chip_offset_y) = (GUIDE_LABEL_OFFSET, GUIDE_LABEL_OFFSET);
-            mark.frame_x = label.frame.x;
-            mark.frame_y = label.frame.y;
-            mark.frame_width = label.frame.width;
-            mark.frame_height = label.frame.height;
+            let text = annotation.measurement_text();
+            let label = guide_label(annotation.at, *orientation, screen, region);
+            // Left without text, `GuideLine` shows no label.
+            if let Some(chip) = guide_label_rect(label, &text, font) {
+                mark.text = text.into();
+                (mark.chip_x, mark.chip_y, mark.width) = (chip.x, chip.y, chip.width);
+            }
         }
     }
     mark
@@ -1777,9 +1867,9 @@ struct GuideLabel {
 /// `region` on that window crosses the guide: it is then the part of the
 /// region on the window, so that the label is in the image. A region under a
 /// pixel on a side is a click, which exports the whole screen, so it changes
-/// nothing. A label too big for the region's part is not shown, so the image
-/// leaves it out: `GuideLine` (`overlay.slint`) decides, as it alone knows
-/// the label's size.
+/// nothing. Where the label then lands, if it fits, is
+/// [`guide_label_rect`]'s; a label that would overlap an earlier guide's is
+/// left out ([`placed_marks`]).
 fn guide_label(
     at: Point,
     orientation: Orientation,
@@ -1813,8 +1903,7 @@ fn export_part(screen: Rect, region: Option<Rect>) -> Option<Rect> {
 // ------------------------------------------------------------- brackets
 
 /// How far a guide's label sits from its guide and from the frame's far
-/// edge: `GuideLine`'s chip offset, passed to it through the mark, so that
-/// the brackets clear the labels exactly.
+/// edge ([`guide_label_rect`]), which the brackets clear the labels by.
 const GUIDE_LABEL_OFFSET: f32 = 6.0;
 
 /// Room a bracket's chip keeps from what it must not touch: the guides, the
@@ -1822,8 +1911,8 @@ const GUIDE_LABEL_OFFSET: f32 = 6.0;
 const BRACKET_GAP: f32 = 6.0;
 
 /// The chip font, as Slint measures it (`chip-advance` and the other probes
-/// in `overlay.slint`). Chips are monospace, so the brackets can be laid out
-/// here, where all of them are known at once.
+/// in `overlay.slint`). Chips are monospace, so the guide labels and the
+/// brackets can be laid out here, where all of them are known at once.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct ChipFont {
     /// The width of one character.
@@ -2244,7 +2333,7 @@ mod tests {
                 measured_to: MeasuredTo::EdgesAndGuides,
             },
         };
-        let mark = annotation_mark(&annotation, SCREEN, None);
+        let mark = annotation_mark(&annotation, SCREEN, None, FONT);
         assert_eq!(mark.kind, MarkKind::Crosshair);
         assert_eq!((mark.rays.north, mark.rays.south), (20.0, 30.0));
         assert_eq!((mark.rays.west, mark.rays.east), (40.0, 50.0));
@@ -2262,7 +2351,7 @@ mod tests {
                 measured_to: MeasuredTo::EdgesAndGuides,
             },
         };
-        let mark = annotation_mark(&annotation, SCREEN, None);
+        let mark = annotation_mark(&annotation, SCREEN, None, FONT);
         assert_eq!(mark.kind, MarkKind::Distance);
         assert_eq!((mark.bx, mark.by), (100.0, 0.0));
         assert_eq!((mark.chip_x, mark.chip_y), (50.0, 0.0));
@@ -2280,7 +2369,7 @@ mod tests {
                 measured_to: MeasuredTo::EdgesAndGuides,
             },
         };
-        let mark = annotation_mark(&annotation, SCREEN, None);
+        let mark = annotation_mark(&annotation, SCREEN, None, FONT);
         assert!(mark.legs);
         assert_eq!((mark.dx.as_str(), mark.dy.as_str()), ("100 px", "50 px"));
     }
@@ -2304,7 +2393,7 @@ mod tests {
                 measured_to: MeasuredTo::EdgesAndGuides,
             },
         };
-        let mark = annotation_mark(&annotation, SCREEN, None);
+        let mark = annotation_mark(&annotation, SCREEN, None, FONT);
         assert_eq!(mark.kind, MarkKind::Rect);
         assert_eq!((mark.x, mark.y), (10.0, 20.0));
         assert_eq!((mark.width, mark.height), (100.0, 50.0));
@@ -2322,7 +2411,7 @@ mod tests {
                 radius: 3.0,
             },
         };
-        let mark = annotation_mark(&annotation, SCREEN, None);
+        let mark = annotation_mark(&annotation, SCREEN, None, FONT);
         assert_eq!(mark.kind, MarkKind::Color);
         assert_eq!(mark.radius, 3.0);
         assert_eq!(mark.text, sample.notations().join("\n"));
@@ -2337,7 +2426,7 @@ mod tests {
                 radius: 0.0,
             },
         };
-        let swatch = annotation_mark(&annotation, SCREEN, None).swatch;
+        let swatch = annotation_mark(&annotation, SCREEN, None, FONT).swatch;
         // The default colour is transparent: an unset swatch would vanish.
         assert_eq!(
             (swatch.red(), swatch.green(), swatch.blue(), swatch.alpha()),
@@ -2580,7 +2669,7 @@ mod tests {
                 orientation: Orientation::Vertical,
             },
         };
-        let mark = annotation_mark(&vertical, SCREEN, None);
+        let mark = annotation_mark(&vertical, SCREEN, None, FONT);
         assert_eq!(mark.kind, MarkKind::Guide);
         assert!(mark.vertical);
         assert_eq!(mark.x, 412.0);
@@ -2592,7 +2681,7 @@ mod tests {
                 orientation: Orientation::Horizontal,
             },
         };
-        let mark = annotation_mark(&horizontal, SCREEN, None);
+        let mark = annotation_mark(&horizontal, SCREEN, None, FONT);
         assert!(!mark.vertical);
         assert_eq!(mark.y, 230.5);
         assert_eq!(mark.text, "y = 230.5");
@@ -2664,25 +2753,13 @@ mod tests {
     }
 
     #[test]
-    fn a_placed_guide_mark_carries_its_label_anchor_and_frame() {
-        let guide = Annotation {
-            at: at(412.0, 80.0),
-            kind: AnnotationKind::Guide {
-                orientation: Orientation::Vertical,
-            },
-        };
+    fn a_placed_guide_mark_carries_its_label_corner_and_width_in_the_export_region() {
+        // "x = 412" is 74 px wide: right of the guide, above the region's
+        // bottom.
         let region = rect(300.0, 100.0, 400.0, 200.0);
-        let mark = annotation_mark(&guide, SCREEN, Some(region));
-        assert_eq!((mark.chip_x, mark.chip_y), (412.0, 300.0));
-        assert_eq!(
-            (
-                mark.frame_x,
-                mark.frame_y,
-                mark.frame_width,
-                mark.frame_height
-            ),
-            (300.0, 100.0, 400.0, 200.0)
-        );
+        let guide = placed_guide(0, Orientation::Vertical, 412.0);
+        let mark = annotation_mark(&guide, SCREEN, Some(region), FONT);
+        assert_eq!((mark.chip_x, mark.chip_y, mark.width), (418.0, 265.0, 74.0));
     }
 
     #[test]
@@ -2982,18 +3059,185 @@ mod tests {
         assert_eq!((mark.y, mark.by, mark.x), (52.0, 100.0, 1800.0));
     }
 
-    #[test]
-    fn a_placed_guide_label_is_set_off_by_the_offset_the_brackets_clear() {
-        let guide = Annotation {
-            at: at(412.0, 80.0),
-            kind: AnnotationKind::Guide {
-                orientation: Orientation::Vertical,
+    // ---- overlapping guide labels -------------------------------------
+
+    /// A guide of `orientation` placed at `position` on `monitor`.
+    fn placed_guide(monitor: usize, orientation: Orientation, position: f32) -> Annotation {
+        let at = match orientation {
+            Orientation::Vertical => Point {
+                monitor,
+                x: position,
+                y: 80.0,
+            },
+            Orientation::Horizontal => Point {
+                monitor,
+                x: 80.0,
+                y: position,
             },
         };
-        let mark = annotation_mark(&guide, SCREEN, None);
+        Annotation {
+            at,
+            kind: AnnotationKind::Guide { orientation },
+        }
+    }
+
+    /// Which guide labels on monitor 0 show, in placement order, with no
+    /// export region unless `region` says otherwise.
+    fn labels_shown(annotations: &[Annotation], region: Option<Rect>) -> Vec<bool> {
+        placed_marks(annotations, 0, SCREEN, region, FONT)
+            .iter()
+            .map(|mark| !mark.text.is_empty())
+            .collect()
+    }
+
+    #[test]
+    fn a_label_past_the_frame_flips_to_the_other_side_of_its_anchor() {
+        // As a guide's label goes above the bottom of the screen.
+        assert_eq!(chip_axis(1080.0, 29.0, 1080.0, 2.0), 1045.0);
+    }
+
+    #[test]
+    fn a_label_flipped_past_the_frame_start_is_kept_inside_it() {
+        assert_eq!(chip_axis(20.0, 74.0, 100.0, 2.0), 2.0);
+    }
+
+    #[test]
+    fn a_guide_label_lands_where_guide_line_draws_it() {
+        // "x = 412" is 74 px wide: right of the guide, above the bottom.
+        let guide = placed_guide(0, Orientation::Vertical, 412.0);
+        let mark = annotation_mark(&guide, SCREEN, None, FONT);
         assert_eq!(
-            (mark.chip_offset_x, mark.chip_offset_y),
-            (GUIDE_LABEL_OFFSET, GUIDE_LABEL_OFFSET)
+            (mark.chip_x, mark.chip_y, mark.width),
+            (418.0, 1045.0, 74.0)
         );
+    }
+
+    #[test]
+    fn the_label_of_a_guide_placed_after_a_close_one_is_hidden() {
+        let guides = [
+            placed_guide(0, Orientation::Vertical, 400.0),
+            placed_guide(0, Orientation::Vertical, 440.0),
+        ];
+        assert_eq!(labels_shown(&guides, None), vec![true, false]);
+    }
+
+    #[test]
+    fn the_label_of_a_guide_placed_before_a_close_one_is_the_one_kept() {
+        let guides = [
+            placed_guide(0, Orientation::Vertical, 440.0),
+            placed_guide(0, Orientation::Vertical, 400.0),
+        ];
+        assert_eq!(labels_shown(&guides, None), vec![true, false]);
+    }
+
+    #[test]
+    fn the_labels_of_guides_far_apart_both_show() {
+        let guides = [
+            placed_guide(0, Orientation::Vertical, 400.0),
+            placed_guide(0, Orientation::Vertical, 500.0),
+        ];
+        assert_eq!(labels_shown(&guides, None), vec![true, true]);
+    }
+
+    #[test]
+    fn a_hidden_label_hides_no_later_one() {
+        // Labels span 106–180, 146–220 and 186–260: the third overlaps only
+        // the second, which is hidden.
+        let guides = [
+            placed_guide(0, Orientation::Vertical, 100.0),
+            placed_guide(0, Orientation::Vertical, 140.0),
+            placed_guide(0, Orientation::Vertical, 180.0),
+        ];
+        assert_eq!(labels_shown(&guides, None), vec![true, false, true]);
+    }
+
+    #[test]
+    fn with_three_close_guides_the_labels_shown_follow_the_placement_order() {
+        // The middle one placed first hides both others.
+        let guides = [
+            placed_guide(0, Orientation::Vertical, 140.0),
+            placed_guide(0, Orientation::Vertical, 100.0),
+            placed_guide(0, Orientation::Vertical, 180.0),
+        ];
+        assert_eq!(labels_shown(&guides, None), vec![true, false, false]);
+    }
+
+    #[test]
+    fn the_label_of_a_horizontal_guide_placed_after_a_close_one_is_hidden() {
+        let guides = [
+            placed_guide(0, Orientation::Horizontal, 400.0),
+            placed_guide(0, Orientation::Horizontal, 420.0),
+        ];
+        assert_eq!(labels_shown(&guides, None), vec![true, false]);
+    }
+
+    #[test]
+    fn close_guides_of_the_other_orientation_keep_their_labels() {
+        let guides = [
+            placed_guide(0, Orientation::Vertical, 400.0),
+            placed_guide(0, Orientation::Horizontal, 400.0),
+        ];
+        assert_eq!(labels_shown(&guides, None), vec![true, true]);
+    }
+
+    #[test]
+    fn labels_meeting_in_the_bottom_right_corner_hide_the_later_one() {
+        // The vertical guide's label flips left of it, at the bottom; the
+        // horizontal one's sits at the right, and flips above it.
+        let guides = [
+            placed_guide(0, Orientation::Vertical, 1880.0),
+            placed_guide(0, Orientation::Horizontal, 1060.0),
+        ];
+        assert_eq!(labels_shown(&guides, None), vec![true, false]);
+    }
+
+    #[test]
+    fn labels_in_the_same_columns_at_different_heights_both_show() {
+        // "x = 1860" flips left, to 1772–1854 at the bottom; "y = 400" sits
+        // at 1840–1914, far higher.
+        let guides = [
+            placed_guide(0, Orientation::Vertical, 1860.0),
+            placed_guide(0, Orientation::Horizontal, 400.0),
+        ];
+        assert_eq!(labels_shown(&guides, None), vec![true, true]);
+    }
+
+    #[test]
+    fn a_close_guide_on_another_monitor_keeps_its_label() {
+        let guides = [
+            placed_guide(1, Orientation::Vertical, 400.0),
+            placed_guide(0, Orientation::Vertical, 440.0),
+        ];
+        assert_eq!(labels_shown(&guides, None), vec![true]);
+    }
+
+    #[test]
+    fn in_an_export_region_the_later_of_two_overlapping_labels_is_hidden() {
+        // Both labels move to the bottom of the region, where they meet.
+        let region = rect(300.0, 100.0, 400.0, 200.0);
+        let guides = [
+            placed_guide(0, Orientation::Vertical, 400.0),
+            placed_guide(0, Orientation::Vertical, 440.0),
+        ];
+        assert_eq!(labels_shown(&guides, Some(region)), vec![true, false]);
+    }
+
+    #[test]
+    fn a_guide_label_too_big_for_its_export_region_has_no_place() {
+        // "x = 400", 74 px wide, does not fit a 40 px-wide region, so it
+        // shows nowhere.
+        let region = rect(390.0, 100.0, 40.0, 200.0);
+        let guide = placed_guide(0, Orientation::Vertical, 400.0);
+        let mark = annotation_mark(&guide, SCREEN, Some(region), FONT);
+        assert_eq!(mark.text, "");
+    }
+
+    #[test]
+    fn a_placed_guide_label_sits_the_label_offset_from_its_guide_and_the_edge() {
+        // The offset the brackets clear the labels by.
+        let guide = placed_guide(0, Orientation::Vertical, 412.0);
+        let mark = annotation_mark(&guide, SCREEN, None, FONT);
+        assert_eq!(mark.chip_x, 412.0 + GUIDE_LABEL_OFFSET);
+        assert_eq!(mark.chip_y + FONT.height, 1080.0 - GUIDE_LABEL_OFFSET);
     }
 }
