@@ -91,7 +91,9 @@ Measurements stay on screen as annotations instead of being copied one at a time
 | `Ctrl+Shift+C`, or the `IMG` button | Drag a region, or click a screen, to copy it as an image with its annotations, then quit. `Esc` cancels. Needs at least one annotation |
 | `G`, or the guide button | Place a guide: a line across the screen, which snaps onto the nearest edge running its way, within the snap distance. It starts vertical; `G` again turns it horizontal and back. A click places it, `Esc` cancels. Placing a guide keeps the current mode |
 | Hold `Shift` | Measure to guides only: crosshair rays and snapping ignore detected edges and stop only at guides, or at the screen's edge. A hint at the bottom shows while it is on |
-| `Ctrl+Z` or `Z` | Undo the last annotation |
+| Right-click | Remove the annotation under the pointer: a rectangle by its outline, not its inside, a guide or a distance by its line, a crosshair or a distance's end by its point, a colour by its centre point, not across its averaging disc. Where several meet, the one placed last goes. `Ctrl+Z` puts it back |
+| Hold `Ctrl` | Edit mode: the live measurement hides, the annotation a right-click would remove is highlighted, and a click places nothing. A hint at the bottom shows while it is on. On macOS, `Cmd` works too |
+| `Ctrl+Z` or `Z` | Undo the last change: a placed annotation goes, a removed one comes back to its place |
 | `Ctrl+Shift+Z` | Redo |
 | `Tab`, `Esc` or `SESSION` | Leave session mode; with annotations placed, hold for a second to discard them |
 | `Q` | Quit; with annotations placed, hold for a second |
