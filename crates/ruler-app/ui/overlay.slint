@@ -16,17 +16,23 @@ export struct Rays {
     east: length,
 }
 
-// Which kind of measurement an annotation is.
-export enum MarkKind { crosshair, rect, color, distance, guide }
+// Which kind of measurement an annotation is. A bracket is not placed: it
+// shows the distance between two neighbouring guides, drawn with the
+// annotations.
+export enum MarkKind { crosshair, rect, color, distance, guide, bracket }
 
 // One placed session annotation, flattened for Slint. `kind` picks which of
 // the fields apply: `crosshair` uses rays from x, y; `rect` uses x, y, width
 // and height; `color` uses radius and swatch at x, y, and `text` is its
 // notations, one per line; `distance` goes from x, y to bx, by; `guide` runs
 // across the window through x when `vertical`, else through y, and its label,
-// `text`, is anchored at chip-x, chip-y and kept inside the frame. `text` and
-// the chip fields place the measurement chip, except for `color`, which shows
-// its bubble instead.
+// `text` when set, `width` wide, has its top-left corner at chip-x, chip-y;
+// `bracket` runs between vertical guides at x and bx, its line at y, when
+// `vertical`, else between horizontal ones at y and by, its line at x, and
+// its chip, `text`, `width` wide, has its top-left corner at chip-x, chip-y.
+// The Rust side lays out the labels of guides and brackets. `text` and the
+// chip fields place the measurement chip, except for `color`, which shows its
+// bubble instead, and `guide` and `bracket`, which place their own.
 export struct AnnotationMark {
     kind: MarkKind,
     vertical: bool,
@@ -47,10 +53,6 @@ export struct AnnotationMark {
     chip-y: length,
     chip-offset-x: length,
     chip-offset-y: length,
-    frame-x: length,
-    frame-y: length,
-    frame-width: length,
-    frame-height: length,
 }
 
 // A text chip that sits next to an anchor point, flipping to the other side
@@ -442,24 +444,18 @@ component Distance {
 // A guide: a line across the whole element through `position`, its x when
 // `vertical`, else its y. 1 px of the guide colour, edged on each side with a
 // light, semi-transparent 1 px outline, so that it shows on dark screens as
-// well as light ones. `label`, when set, is anchored at label-x, label-y and
-// kept inside the frame: the Rust side puts it at the guide's far end, in
-// the window or in the image export's region. Sized to the canvas.
-//
-// A label too big for its frame, with its margins, is not shown: in an
-// export region too small to hold it, it would cover the content and be cut
-// off in the image, so the image leaves it out. The window always holds it.
-// Decided here, as only Slint knows the label's rendered size.
+// well as light ones. `label`, when set, shows in a chip `label-width` wide
+// with its top-left corner at label-x, label-y. The Rust side places it
+// (`guide_label_rect`): at the guide's far end, in the window or in the image
+// export's region, and with no text when it does not fit there or would
+// overlap the label of a guide placed before. Sized to the canvas.
 component GuideLine {
     in property <bool> vertical;
     in property <length> position;
     in property <string> label;
     in property <length> label-x;
     in property <length> label-y;
-    in property <length> frame-x;
-    in property <length> frame-y;
-    in property <length> frame-width;
-    in property <length> frame-height;
+    in property <length> label-width;
 
     Rectangle {
         x: root.vertical ? root.position - 1px : 0;
@@ -476,29 +472,100 @@ component GuideLine {
         background: Theme.guide;
     }
 
-    // The chip's size depends on its text only, never on whether it shows,
-    // so deciding from it whether to show it makes no binding loop.
-    property <bool> fits: chip.width + 2 * chip.margin <= root.frame-width
-        && chip.height + 2 * chip.margin <= root.frame-height;
+    Chip {
+        text: root.label;
+        width: root.label-width;
+        anchor-x: root.label-x;
+        anchor-y: root.label-y;
+        offset-x: 0;
+        offset-y: 0;
+        canvas-width: root.width;
+        canvas-height: root.height;
+    }
+}
 
-    // The chip is placed in the frame's own px. Anchored on the frame's far
-    // edge, it flips back inside, beside the guide.
-    Rectangle {
-        x: root.frame-x;
-        y: root.frame-y;
-        width: root.frame-width;
-        height: root.frame-height;
-        visible: root.fits;
+// An axis-aligned bar of `ink`: from `start` for `span` along its axis,
+// horizontal when `horizontal`, and from `across` for `thickness` across it.
+component Bar inherits Rectangle {
+    in property <bool> horizontal;
+    in property <length> start;
+    in property <length> span;
+    in property <length> across;
+    in property <length> thickness;
+    in property <brush> ink;
 
-        chip := Chip {
-            text: root.label;
-            anchor-x: root.label-x - root.frame-x;
-            anchor-y: root.label-y - root.frame-y;
-            offset-x: 6px;
-            offset-y: 6px;
-            canvas-width: parent.width;
-            canvas-height: parent.height;
-        }
+    x: root.horizontal ? root.start : root.across;
+    y: root.horizontal ? root.across : root.start;
+    width: root.horizontal ? root.span : root.thickness;
+    height: root.horizontal ? root.thickness : root.span;
+    background: root.ink;
+}
+
+// The distance between two neighbouring parallel guides at `from` and `to`:
+// their x when `vertical`, else their y. A line from one guide to the other
+// through `line`, capped at each and edged like a guide so that it shows on
+// dark screens as well as light ones, and `label` in a chip of the guide
+// colour, `chip-width` wide, with its top-left corner at chip-x, chip-y. The
+// Rust side lays all of a window's brackets out together (`lay_out_brackets`),
+// as no bracket can see the others from here. Sized to the canvas.
+component Bracket {
+    in property <bool> vertical;
+    in property <length> from;
+    in property <length> to;
+    in property <length> line;
+    in property <string> label;
+    in property <length> chip-x;
+    in property <length> chip-y;
+    in property <length> chip-width;
+
+    property <length> cap: 5px;
+    property <length> low: min(root.from, root.to);
+    property <length> span: abs(root.to - root.from);
+
+    // The light edging first, then the line and its caps over it.
+    Bar {
+        horizontal: root.vertical;
+        start: root.low;
+        span: root.span + 1px;
+        across: root.line - 1px;
+        thickness: 3px;
+        ink: Theme.guide-outline;
+    }
+    for end in [root.low, root.low + root.span]: Bar {
+        horizontal: !root.vertical;
+        start: root.line - root.cap - 1px;
+        span: 2 * root.cap + 3px;
+        across: end - 1px;
+        thickness: 3px;
+        ink: Theme.guide-outline;
+    }
+    Bar {
+        horizontal: root.vertical;
+        start: root.low;
+        span: root.span + 1px;
+        across: root.line;
+        thickness: 1px;
+        ink: Theme.guide;
+    }
+    for end in [root.low, root.low + root.span]: Bar {
+        horizontal: !root.vertical;
+        start: root.line - root.cap;
+        span: 2 * root.cap + 1px;
+        across: end;
+        thickness: 1px;
+        ink: Theme.guide;
+    }
+
+    Chip {
+        text: root.label;
+        background: Theme.guide;
+        width: root.chip-width;
+        anchor-x: root.chip-x;
+        anchor-y: root.chip-y;
+        offset-x: 0;
+        offset-y: 0;
+        canvas-width: root.width;
+        canvas-height: root.height;
     }
 }
 
@@ -554,12 +621,22 @@ component Annotation {
         label: root.mark.text;
         label-x: root.mark.chip-x;
         label-y: root.mark.chip-y;
-        frame-x: root.mark.frame-x;
-        frame-y: root.mark.frame-y;
-        frame-width: root.mark.frame-width;
-        frame-height: root.mark.frame-height;
+        label-width: root.mark.width;
     }
-    if root.mark.kind != MarkKind.color && root.mark.kind != MarkKind.guide: Chip {
+    if root.mark.kind == MarkKind.bracket: Bracket {
+        width: 100%;
+        height: 100%;
+        vertical: root.mark.vertical;
+        from: root.mark.vertical ? root.mark.x : root.mark.y;
+        to: root.mark.vertical ? root.mark.bx : root.mark.by;
+        line: root.mark.vertical ? root.mark.y : root.mark.x;
+        label: root.mark.text;
+        chip-x: root.mark.chip-x;
+        chip-y: root.mark.chip-y;
+        chip-width: root.mark.width;
+    }
+    if root.mark.kind != MarkKind.color && root.mark.kind != MarkKind.guide
+        && root.mark.kind != MarkKind.bracket: Chip {
         text: root.mark.text;
         anchor-x: root.mark.chip-x;
         anchor-y: root.mark.chip-y;
@@ -697,9 +774,19 @@ export component Overlay inherits Window {
     // Key text as Slint reports it, the modifiers that matter (ctrl, shift),
     // and whether it is an auto-repeat of a held key.
     callback key(string, bool, bool, bool) -> bool;
-    // Any key went up, or the focus went away and the releases with it.
-    callback key-released();
+    // A key went up, with its text as `key` reports it.
+    callback key-released(string);
+    // The focus went away, and with it the releases of the keys held down.
     callback focus-lost();
+
+    // The chip font, measured on two chips that are never shown, for the
+    // Rust side, which lays out the guide labels and the brackets: the width
+    // of one character, what a chip adds to its text's width, its height,
+    // and its margin.
+    out property <length> chip-advance: (probe-ten.width - probe-one.width) / 9;
+    out property <length> chip-padding: probe-one.width - root.chip-advance;
+    out property <length> chip-height: probe-one.height;
+    out property <length> chip-margin: probe-one.margin;
 
     no-frame: true;
     // For Alt+Tab and the taskbar on X11 and Windows. Wayland ignores it and
@@ -708,13 +795,22 @@ export component Overlay inherits Window {
     icon: @image-url("../assets/screen-ruler.svg");
     forward-focus: keys;
 
+    probe-one := Chip {
+        text: "0";
+        visible: false;
+    }
+    probe-ten := Chip {
+        text: "0000000000";
+        visible: false;
+    }
+
     keys := FocusScope {
         key-pressed(event) => {
             root.key(event.text, event.modifiers.control || event.modifiers.meta, event.modifiers.shift, event.repeat)
                 ? accept : reject
         }
-        key-released => {
-            root.key-released();
+        key-released(event) => {
+            root.key-released(event.text);
             accept
         }
         focus-lost => {

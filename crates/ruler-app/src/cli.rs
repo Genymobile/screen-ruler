@@ -125,7 +125,10 @@ KEYS
     G              Place a guide, a line across the screen that snaps to
                    edges, in session mode (entered if need be): G again
                    turns it between vertical and horizontal, a click
-                   places it, Esc cancels
+                   places it, Esc cancels. A guide is an edge: crosshair
+                   rays stop at it and snapping catches it
+    Shift          Hold in session mode to measure to guides only: the
+                   crosshair and snapping ignore detected edges
     ? or H         Toggle the shortcut overlay
     Esc / Q        Quit; in session mode, Esc leaves the session first
 ",
@@ -159,6 +162,7 @@ pub const KEYS: &[&str] = &[
     "Z",
     "Ctrl+Shift+Z",
     "G",
+    "Shift",
     "Esc",
     "Q",
 ];

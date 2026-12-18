@@ -321,6 +321,90 @@ impl Orientation {
             Orientation::Horizontal => "Horizontal guide",
         }
     }
+
+    /// Guides of this orientation, as a pair's Markdown line names them.
+    fn plural(self) -> &'static str {
+        match self {
+            Orientation::Vertical => "vertical guides",
+            Orientation::Horizontal => "horizontal guides",
+        }
+    }
+}
+
+/// A placed guide, as measuring sees it: a line on one monitor that crosshair
+/// rays stop at and snapping catches, as they do a detected edge.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Guide {
+    pub monitor: usize,
+    pub orientation: Orientation,
+    /// Its x when vertical, its y when horizontal, in its monitor's logical
+    /// px.
+    pub position: f32,
+}
+
+/// Two neighbouring parallel guides on one monitor, with no third parallel
+/// guide between them: the distance between them is always shown, as a
+/// bracket, and listed in the Markdown export.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GuidePair {
+    pub monitor: usize,
+    pub orientation: Orientation,
+    /// The lower position of the two, then the higher one.
+    pub from: f32,
+    pub to: f32,
+}
+
+impl GuidePair {
+    /// The distance between the two guides, in logical px.
+    pub fn distance(&self) -> f32 {
+        self.to - self.from
+    }
+
+    /// Its Markdown line: `- 372 px between vertical guides at x = 40 and
+    /// x = 412`, with `monitor` (such as ` on monitor 2`, or empty) at the
+    /// end.
+    fn markdown(&self, monitor: &str) -> String {
+        format!(
+            "- {} between {} at {} and {}{monitor}",
+            format_distance(self.distance()),
+            self.orientation.plural(),
+            format_guide(self.orientation, self.from),
+            format_guide(self.orientation, self.to),
+        )
+    }
+}
+
+/// What crosshair rays stop at and snapping catches, besides the screen's
+/// boundary.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MeasuredTo {
+    /// Detected edges and guides, whichever comes first: the default.
+    #[default]
+    EdgesAndGuides,
+    /// Guides only, detected edges ignored: while Shift is held in a
+    /// session.
+    GuidesOnly,
+}
+
+impl MeasuredTo {
+    /// What a measurement taken at two points, one at `self` and one at
+    /// `other`, is measured to: guides only when both points were.
+    pub fn both(self, other: MeasuredTo) -> MeasuredTo {
+        if self == MeasuredTo::GuidesOnly && other == MeasuredTo::GuidesOnly {
+            MeasuredTo::GuidesOnly
+        } else {
+            MeasuredTo::EdgesAndGuides
+        }
+    }
+
+    /// What a measurement's Markdown line ends with, to say how it was
+    /// measured: nothing by default, ` (guides only)` for guides only.
+    fn markdown_suffix(self) -> &'static str {
+        match self {
+            MeasuredTo::EdgesAndGuides => "",
+            MeasuredTo::GuidesOnly => " (guides only)",
+        }
+    }
 }
 
 /// What a placed annotation records.
@@ -332,6 +416,8 @@ pub enum AnnotationKind {
         south: f32,
         west: f32,
         east: f32,
+        /// What the rays stopped at, which its Markdown line says.
+        measured_to: MeasuredTo,
     },
     Rect {
         width: f32,
@@ -339,6 +425,8 @@ pub enum AnnotationKind {
         /// Which of the rectangle modes measured it, for its heading in the
         /// Markdown export. Each other kind is measured by one mode only.
         mode: Mode,
+        /// What its corners snapped onto, which its Markdown line says.
+        measured_to: MeasuredTo,
     },
     Color {
         sample: Sample,
@@ -347,6 +435,8 @@ pub enum AnnotationKind {
     Distance {
         to_x: f32,
         to_y: f32,
+        /// What its points snapped onto, which its Markdown line says.
+        measured_to: MeasuredTo,
     },
     /// A line across the whole monitor, through the annotation's `at`. No
     /// mode measures it: G places it in any mode.
@@ -365,6 +455,17 @@ impl AnnotationKind {
             AnnotationKind::Color { .. } => Mode::ColorPicker.export_title(),
             AnnotationKind::Distance { .. } => Mode::Distance.export_title(),
             AnnotationKind::Guide { orientation } => orientation.export_title(),
+        }
+    }
+
+    /// What it was measured to. A colour and a guide measure to nothing, so
+    /// they have the default, which their Markdown line does not mention.
+    fn measured_to(&self) -> MeasuredTo {
+        match self {
+            AnnotationKind::Crosshair { measured_to, .. }
+            | AnnotationKind::Rect { measured_to, .. }
+            | AnnotationKind::Distance { measured_to, .. } => *measured_to,
+            AnnotationKind::Color { .. } | AnnotationKind::Guide { .. } => MeasuredTo::default(),
         }
     }
 }
@@ -391,6 +492,7 @@ impl Annotation {
                 width,
                 height,
                 mode: Mode::RectDrag,
+                measured_to: MeasuredTo::EdgesAndGuides,
             },
         }
     }
@@ -405,10 +507,11 @@ impl Annotation {
                 south,
                 west,
                 east,
+                ..
             } => format_size(east - west, south - north),
             AnnotationKind::Rect { width, height, .. } => format_size(*width, *height),
             AnnotationKind::Color { sample, .. } => sample.summary(),
-            AnnotationKind::Distance { to_x, to_y } => {
+            AnnotationKind::Distance { to_x, to_y, .. } => {
                 format_distance_summary(self.at.x, self.at.y, *to_x, *to_y)
             }
             AnnotationKind::Guide { orientation } => {
@@ -606,6 +709,9 @@ pub struct DragState {
     /// snapped corners instead makes a real drag that begins and ends inside
     /// one edge's snap radius collapse to zero length and be thrown away.
     pub press: (f32, f32),
+    /// What the start corner was taken to: guides only when Shift was held
+    /// at the press. See [`RulerState::rect_measured_to`].
+    pub start_measured_to: MeasuredTo,
 }
 
 impl DragState {
@@ -619,6 +725,19 @@ impl DragState {
             start,
             end: start,
             press,
+            start_measured_to: MeasuredTo::EdgesAndGuides,
+        }
+    }
+
+    /// Moves the free corner to `to`, where something placed now would
+    /// land, while the drag is active and `to` is on its monitor: another
+    /// monitor's coordinates are in a different space.
+    pub fn follow(&mut self, to: Option<Point>) {
+        if !self.active {
+            return;
+        }
+        if let Some(to) = to.filter(|to| to.monitor == self.monitor) {
+            self.end = (to.x, to.y);
         }
     }
 
@@ -706,10 +825,17 @@ pub struct RulerState {
     pub container: Option<Rect>,
     /// Colour under the cursor, in the eyedropper mode.
     pub sample: Option<(Point, Sample)>,
-    /// First placed point, while awaiting the second.
+    /// First placed point, while awaiting the second. Set it with
+    /// [`Self::set_distance_anchor`], which records `anchor_measured_to`.
     pub distance_anchor: Option<Point>,
+    /// What the first point was taken to, for
+    /// [`Self::distance_measured_to`].
+    anchor_measured_to: MeasuredTo,
     /// The guide being placed, if any. Only ever set in a session.
     pub guide: Option<GuidePlacement>,
+    /// Guides only while Shift is held in a session; see
+    /// [`Self::measured_to`] for what that changes in each mode.
+    measure_to: MeasuredTo,
 
     /// Whether the image export waits for a drag or a click, armed by
     /// Ctrl+Shift+C or the IMG button.
@@ -754,7 +880,9 @@ impl RulerState {
             container: None,
             sample: None,
             distance_anchor: None,
+            anchor_measured_to: MeasuredTo::EdgesAndGuides,
             guide: None,
+            measure_to: MeasuredTo::EdgesAndGuides,
             export_armed: false,
             export_drag: DragState::default(),
             help_visible: true,
@@ -892,41 +1020,54 @@ impl RulerState {
     /// - Rectangle @ (12, 34) on monitor 2: 100 × 50 px
     /// - Distance on monitor 1: A(5, 6) → B(105, 6) — 100 px
     /// - Vertical guide at x = 412 px on monitor 2
+    /// - Crosshair @ (60, 30) on monitor 2: 372 × 48 px (guides only)
+    /// - 372 px between vertical guides at x = 40 and x = 412 on monitor 2
     /// ```
+    ///
+    /// A measurement taken to guides only ends with ` (guides only)`. The
+    /// distances between neighbouring guides come last, after what was
+    /// placed: they are not placed but follow from the guides, and in
+    /// [`Self::guide_pairs`]'s order, by position, a rhythm reads as a
+    /// sequence.
     pub fn annotations_markdown(&self) -> String {
         let spans_monitors = self
             .annotations
             .windows(2)
             .any(|w| w[0].at.monitor != w[1].at.monitor);
-        self.annotations
-            .iter()
-            .map(|annotation| {
-                let title = annotation.kind.export_title();
-                let measurement = annotation.measurement_text();
-                // Numbered from 1 in capture order: by top edge, then by
-                // left edge.
-                let monitor = if spans_monitors {
-                    let number = annotation.at.monitor + 1;
-                    format!(" on monitor {number}")
-                } else {
-                    String::new()
-                };
-                match annotation.kind {
-                    // A guide is only a position, which its measurement is.
-                    AnnotationKind::Guide { .. } => {
-                        format!("- {title} at {measurement} px{monitor}")
-                    }
-                    // A distance already names both endpoints, so prefixing it
-                    // with a single anchor coordinate would be redundant.
-                    AnnotationKind::Distance { .. } => format!("- {title}{monitor}: {measurement}"),
-                    _ => {
-                        let (x, y) = (annotation.at.x.round(), annotation.at.y.round());
-                        format!("- {title} @ ({x}, {y}){monitor}: {measurement}")
-                    }
+        // Numbered from 1 in capture order: by top edge, then by left edge.
+        let on_monitor = |monitor: usize| {
+            if spans_monitors {
+                format!(" on monitor {}", monitor + 1)
+            } else {
+                String::new()
+            }
+        };
+        let placed = self.annotations.iter().map(|annotation| {
+            let title = annotation.kind.export_title();
+            let measurement = annotation.measurement_text();
+            let monitor = on_monitor(annotation.at.monitor);
+            let how = annotation.kind.measured_to().markdown_suffix();
+            match annotation.kind {
+                // A guide is only a position, which its measurement is.
+                AnnotationKind::Guide { .. } => {
+                    format!("- {title} at {measurement} px{monitor}")
                 }
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
+                // A distance already names both endpoints, so prefixing it
+                // with a single anchor coordinate would be redundant.
+                AnnotationKind::Distance { .. } => {
+                    format!("- {title}{monitor}: {measurement}{how}")
+                }
+                _ => {
+                    let (x, y) = (annotation.at.x.round(), annotation.at.y.round());
+                    format!("- {title} @ ({x}, {y}){monitor}: {measurement}{how}")
+                }
+            }
+        });
+        let pairs = self
+            .guide_pairs()
+            .into_iter()
+            .map(|pair| pair.markdown(&on_monitor(pair.monitor)));
+        placed.chain(pairs).collect::<Vec<_>>().join("\n")
     }
 
     /// Copies all annotations as Markdown, then quits, as a quick-mode copy
@@ -969,6 +1110,7 @@ impl RulerState {
             self.drag.clear();
             self.distance_anchor = None;
             self.guide = None;
+            self.measure_to = MeasuredTo::EdgesAndGuides;
             self.feedback.clear();
         }
         self.cancel_hold();
@@ -1225,6 +1367,115 @@ impl RulerState {
     /// the session or arming the image export.
     pub fn cancel_guide(&mut self) {
         self.guide = None;
+    }
+
+    /// The placed guides, in the order they were placed.
+    pub fn guides(&self) -> Vec<Guide> {
+        self.annotations
+            .iter()
+            .filter_map(|annotation| match annotation.kind {
+                AnnotationKind::Guide { orientation } => Some(Guide {
+                    monitor: annotation.at.monitor,
+                    orientation,
+                    position: orientation.position(annotation.at),
+                }),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Every pair of neighbouring parallel guides, by monitor, vertical
+    /// guides first, then by position. Guides at the same position count as
+    /// one: there is no distance between them to show.
+    pub fn guide_pairs(&self) -> Vec<GuidePair> {
+        let mut guides = self.guides();
+        guides.sort_by(|a, b| {
+            let key = |g: &Guide| (g.monitor, g.orientation == Orientation::Horizontal);
+            key(a).cmp(&key(b)).then(a.position.total_cmp(&b.position))
+        });
+        guides.dedup();
+        guides
+            .windows(2)
+            .filter(|w| w[0].monitor == w[1].monitor && w[0].orientation == w[1].orientation)
+            .map(|w| GuidePair {
+                monitor: w[0].monitor,
+                orientation: w[0].orientation,
+                from: w[0].position,
+                to: w[1].position,
+            })
+            .collect()
+    }
+
+    // ------------------------------------------------- measuring to guides
+
+    /// Shift went down: in a session, measure to guides only until it goes
+    /// up. Outside a session there are no guides, so it does nothing.
+    /// Returns whether that changed anything.
+    pub fn hold_guides_only(&mut self) -> bool {
+        let before = self.measure_to;
+        if self.session {
+            self.measure_to = MeasuredTo::GuidesOnly;
+        }
+        self.measure_to != before
+    }
+
+    /// Shift went up: measure to edges and guides again. Returns whether that
+    /// changed anything.
+    pub fn release_guides_only(&mut self) -> bool {
+        let before = self.measure_to;
+        self.measure_to = MeasuredTo::EdgesAndGuides;
+        self.measure_to != before
+    }
+
+    /// What the current mode's measurement stops at. Guides only while Shift
+    /// is held, in the modes that measure to edges: the crosshair, by its
+    /// rays, and the modes that snap. The others find edges in their own way
+    /// (container detection, shrink-to-fit) or none (the colour picker), so
+    /// Shift changes nothing there.
+    pub fn measured_to(&self) -> MeasuredTo {
+        if self.mode == Mode::Crosshair || self.mode.snaps() {
+            self.measure_to
+        } else {
+            MeasuredTo::EdgesAndGuides
+        }
+    }
+
+    /// Places point A of a distance, or drops it with `None`, recording
+    /// whether it was taken to guides only.
+    pub fn set_distance_anchor(&mut self, anchor: Option<Point>) {
+        self.distance_anchor = anchor;
+        self.anchor_measured_to = self.measured_to();
+    }
+
+    /// Starts a rectangle drag on `monitor` (see [`DragState::pressed`]),
+    /// recording whether its start corner was taken to guides only.
+    pub fn start_drag(&mut self, monitor: usize, start: (f32, f32), press: (f32, f32)) {
+        self.drag = DragState {
+            start_measured_to: self.measured_to(),
+            ..DragState::pressed(monitor, start, press)
+        };
+    }
+
+    /// What a distance from the anchor to a point placed now is measured
+    /// to: guides only when point A was taken with Shift held, and point B
+    /// is now.
+    pub fn distance_measured_to(&self) -> MeasuredTo {
+        self.anchor_measured_to.both(self.measured_to())
+    }
+
+    /// What a rectangle from the drag's start to a corner placed now is
+    /// measured to: guides only when Shift was held at the press, and is
+    /// now. A rectangle not dragged, such as a container, is never guides
+    /// only, as [`Self::measured_to`] says for its mode.
+    pub fn rect_measured_to(&self) -> MeasuredTo {
+        self.drag.start_measured_to.both(self.measured_to())
+    }
+
+    /// The window lost the focus, and with it the releases of the keys held
+    /// down: ends a hold, and guides only.
+    pub fn focus_lost(&mut self) {
+        self.release_destructive();
+        self.release_guides_only();
     }
 
     // ------------------------------------------------------------ controls
@@ -1624,6 +1875,7 @@ mod tests {
             kind: AnnotationKind::Distance {
                 to_x: 105.0,
                 to_y: 6.0,
+                measured_to: MeasuredTo::EdgesAndGuides,
             },
         });
 
@@ -1658,6 +1910,7 @@ mod tests {
             kind: AnnotationKind::Distance {
                 to_x: 105.0,
                 to_y: 6.0,
+                measured_to: MeasuredTo::EdgesAndGuides,
             },
         });
 
@@ -1698,6 +1951,7 @@ mod tests {
             kind: AnnotationKind::Distance {
                 to_x: 5.0,
                 to_y: 56.0,
+                measured_to: MeasuredTo::EdgesAndGuides,
             },
         });
         s.add_annotation(Annotation::test_rect(12.0, 34.0, 100.0, 50.0));
@@ -2534,6 +2788,7 @@ mod tests {
             // Both corners snapped onto the same edge pixel.
             start: (96.0, 96.0),
             end: (96.0, 96.0),
+            ..DragState::default()
         };
 
         assert!(
@@ -2557,6 +2812,7 @@ mod tests {
             start: (100.0, 100.0),
             end: (40.0, 30.0),
             press: (100.0, 100.0),
+            ..DragState::default()
         };
         let rect = drag.rect().expect("selection");
         assert_eq!(
@@ -2806,5 +3062,290 @@ mod tests {
         let markdown = s.annotations_markdown();
         let lines: Vec<&str> = markdown.lines().collect();
         assert_eq!(lines[1], "- Vertical guide at x = 412 px on monitor 2");
+    }
+
+    // ---- measuring to guides ------------------------------------------
+
+    #[test]
+    fn shift_measures_to_guides_only_in_a_session() {
+        let mut s = state();
+        s.set_session(true);
+        assert!(s.hold_guides_only());
+        assert_eq!(s.measured_to(), MeasuredTo::GuidesOnly);
+    }
+
+    #[test]
+    fn shift_does_nothing_outside_a_session() {
+        let mut s = state();
+        assert!(!s.hold_guides_only());
+        assert_eq!(s.measured_to(), MeasuredTo::EdgesAndGuides);
+    }
+
+    #[test]
+    fn releasing_shift_measures_to_edges_and_guides_again() {
+        let mut s = state();
+        s.set_session(true);
+        s.hold_guides_only();
+        assert!(s.release_guides_only());
+        assert_eq!(s.measured_to(), MeasuredTo::EdgesAndGuides);
+    }
+
+    #[test]
+    fn losing_the_focus_ends_guides_only() {
+        let mut s = state();
+        s.set_session(true);
+        s.hold_guides_only();
+        s.focus_lost();
+        assert_eq!(s.measured_to(), MeasuredTo::EdgesAndGuides);
+    }
+
+    #[test]
+    fn leaving_the_session_ends_guides_only() {
+        let mut s = state();
+        s.set_session(true);
+        s.hold_guides_only();
+        s.set_session(false);
+        s.set_session(true);
+        assert_eq!(s.measured_to(), MeasuredTo::EdgesAndGuides);
+    }
+
+    #[test]
+    fn guides_only_applies_to_the_crosshair_and_the_snapping_modes_alone() {
+        let mut s = state();
+        s.set_session(true);
+        s.hold_guides_only();
+        for mode in Mode::ALL {
+            s.set_mode(mode);
+            let expected = if matches!(mode, Mode::Crosshair | Mode::RectDrag | Mode::Distance) {
+                MeasuredTo::GuidesOnly
+            } else {
+                MeasuredTo::EdgesAndGuides
+            };
+            assert_eq!(s.measured_to(), expected, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn markdown_export_marks_a_crosshair_measured_to_guides_only() {
+        let mut s = state();
+        s.add_annotation(Annotation {
+            at: point(60.0, 30.0),
+            kind: AnnotationKind::Crosshair {
+                north: 6.0,
+                south: 54.0,
+                west: 40.0,
+                east: 412.0,
+                measured_to: MeasuredTo::GuidesOnly,
+            },
+        });
+        assert_eq!(
+            s.annotations_markdown(),
+            "- Crosshair @ (60, 30): 372 \u{00D7} 48 px (guides only)"
+        );
+    }
+
+    #[test]
+    fn markdown_export_marks_a_rectangle_snapped_to_guides_only() {
+        let mut s = state();
+        s.add_annotation(Annotation {
+            at: point(40.0, 6.0),
+            kind: AnnotationKind::Rect {
+                width: 372.0,
+                height: 48.0,
+                mode: Mode::RectDrag,
+                measured_to: MeasuredTo::GuidesOnly,
+            },
+        });
+        assert_eq!(
+            s.annotations_markdown(),
+            "- Rectangle @ (40, 6): 372 \u{00D7} 48 px (guides only)"
+        );
+    }
+
+    #[test]
+    fn markdown_export_marks_a_distance_snapped_to_guides_only() {
+        let mut s = state();
+        s.add_annotation(Annotation {
+            at: point(40.0, 6.0),
+            kind: AnnotationKind::Distance {
+                to_x: 412.0,
+                to_y: 6.0,
+                measured_to: MeasuredTo::GuidesOnly,
+            },
+        });
+        assert_eq!(
+            s.annotations_markdown(),
+            "- Distance: A(40, 6) \u{2192} B(412, 6) \u{2014} 372 px (guides only)"
+        );
+    }
+
+    #[test]
+    fn two_parallel_guides_make_one_pair() {
+        let mut s = state();
+        s.add_annotation(guide_at(0, 412.0, 0.0, Orientation::Vertical));
+        s.add_annotation(guide_at(0, 40.0, 0.0, Orientation::Vertical));
+        assert_eq!(
+            s.guide_pairs(),
+            vec![GuidePair {
+                monitor: 0,
+                orientation: Orientation::Vertical,
+                from: 40.0,
+                to: 412.0,
+            }]
+        );
+    }
+
+    #[test]
+    fn three_parallel_guides_make_two_pairs_of_neighbours() {
+        let mut s = state();
+        for y in [148.0, 52.0, 100.0] {
+            s.add_annotation(guide_at(0, 0.0, y, Orientation::Horizontal));
+        }
+        let pairs: Vec<(f32, f32)> = s.guide_pairs().iter().map(|p| (p.from, p.to)).collect();
+        assert_eq!(pairs, vec![(52.0, 100.0), (100.0, 148.0)]);
+    }
+
+    #[test]
+    fn guides_of_different_orientations_do_not_pair() {
+        let mut s = state();
+        s.add_annotation(guide_at(0, 40.0, 80.0, Orientation::Vertical));
+        s.add_annotation(guide_at(0, 60.0, 100.0, Orientation::Horizontal));
+        assert_eq!(s.guide_pairs(), vec![]);
+    }
+
+    #[test]
+    fn guides_on_different_monitors_do_not_pair() {
+        let mut s = state();
+        s.add_annotation(guide_at(0, 40.0, 0.0, Orientation::Vertical));
+        s.add_annotation(guide_at(1, 412.0, 0.0, Orientation::Vertical));
+        assert_eq!(s.guide_pairs(), vec![]);
+    }
+
+    #[test]
+    fn guides_at_the_same_position_make_no_pair_of_their_own() {
+        let mut s = state();
+        s.add_annotation(guide_at(0, 40.0, 0.0, Orientation::Vertical));
+        s.add_annotation(guide_at(0, 40.0, 90.0, Orientation::Vertical));
+        s.add_annotation(guide_at(0, 412.0, 0.0, Orientation::Vertical));
+        let pairs: Vec<(f32, f32)> = s.guide_pairs().iter().map(|p| (p.from, p.to)).collect();
+        assert_eq!(pairs, vec![(40.0, 412.0)]);
+    }
+
+    #[test]
+    fn markdown_export_lists_the_distance_between_neighbouring_guides_after_the_annotations() {
+        let mut s = state();
+        s.add_annotation(guide_at(0, 412.0, 0.0, Orientation::Vertical));
+        s.add_annotation(guide_at(0, 40.0, 0.0, Orientation::Vertical));
+        assert_eq!(
+            s.annotations_markdown(),
+            "- Vertical guide at x = 412 px\n\
+             - Vertical guide at x = 40 px\n\
+             - 372 px between vertical guides at x = 40 and x = 412"
+        );
+    }
+
+    #[test]
+    fn markdown_export_names_the_monitor_of_a_guide_pair_when_annotations_span_several() {
+        let mut s = state();
+        s.add_annotation(Annotation::test_rect(12.0, 34.0, 100.0, 50.0));
+        s.add_annotation(guide_at(1, 52.0, 0.0, Orientation::Horizontal));
+        s.add_annotation(guide_at(1, 52.0, 100.5, Orientation::Horizontal));
+        s.add_annotation(guide_at(1, 52.0, 52.0, Orientation::Horizontal));
+        let markdown = s.annotations_markdown();
+        let pairs: Vec<&str> = markdown.lines().skip(4).collect();
+        assert_eq!(
+            pairs,
+            vec![
+                "- 52 px between horizontal guides at y = 0 and y = 52 on monitor 2",
+                "- 48.5 px between horizontal guides at y = 52 and y = 100.5 on monitor 2",
+            ]
+        );
+    }
+
+    /// A session in `mode`, with Shift held when `held`.
+    fn session_in(mode: Mode, held: bool) -> RulerState {
+        let mut s = state();
+        s.set_session(true);
+        s.set_mode(mode);
+        if held {
+            s.hold_guides_only();
+        }
+        s
+    }
+
+    #[test]
+    fn a_distance_with_both_points_placed_with_shift_is_guides_only() {
+        let mut s = session_in(Mode::Distance, true);
+        s.set_distance_anchor(Some(point(40.0, 6.0)));
+        assert_eq!(s.distance_measured_to(), MeasuredTo::GuidesOnly);
+    }
+
+    #[test]
+    fn a_distance_whose_point_a_was_placed_without_shift_is_not_guides_only() {
+        let mut s = session_in(Mode::Distance, false);
+        s.set_distance_anchor(Some(point(40.0, 6.0)));
+        s.hold_guides_only();
+        assert_eq!(s.distance_measured_to(), MeasuredTo::EdgesAndGuides);
+    }
+
+    #[test]
+    fn a_distance_whose_point_b_is_placed_without_shift_is_not_guides_only() {
+        let mut s = session_in(Mode::Distance, true);
+        s.set_distance_anchor(Some(point(40.0, 6.0)));
+        s.release_guides_only();
+        assert_eq!(s.distance_measured_to(), MeasuredTo::EdgesAndGuides);
+    }
+
+    #[test]
+    fn a_rectangle_pressed_and_released_with_shift_is_guides_only() {
+        let mut s = session_in(Mode::RectDrag, true);
+        s.start_drag(0, (40.0, 6.0), (40.0, 6.0));
+        assert_eq!(s.rect_measured_to(), MeasuredTo::GuidesOnly);
+    }
+
+    #[test]
+    fn a_rectangle_pressed_without_shift_is_not_guides_only() {
+        let mut s = session_in(Mode::RectDrag, false);
+        s.start_drag(0, (40.0, 6.0), (40.0, 6.0));
+        s.hold_guides_only();
+        assert_eq!(s.rect_measured_to(), MeasuredTo::EdgesAndGuides);
+    }
+
+    #[test]
+    fn a_rectangle_released_without_shift_is_not_guides_only() {
+        let mut s = session_in(Mode::RectDrag, true);
+        s.start_drag(0, (40.0, 6.0), (40.0, 6.0));
+        s.release_guides_only();
+        assert_eq!(s.rect_measured_to(), MeasuredTo::EdgesAndGuides);
+    }
+
+    #[test]
+    fn a_container_is_never_guides_only() {
+        let mut s = session_in(Mode::RectDrag, true);
+        s.start_drag(0, (40.0, 6.0), (40.0, 6.0));
+        s.set_mode(Mode::Container);
+        assert_eq!(s.rect_measured_to(), MeasuredTo::EdgesAndGuides);
+    }
+
+    #[test]
+    fn an_active_drag_follows_the_placement() {
+        let mut drag = DragState::pressed(0, (1.0, 2.0), (1.0, 2.0));
+        drag.follow(Some(point(30.0, 40.0)));
+        assert_eq!(drag.end, (30.0, 40.0));
+    }
+
+    #[test]
+    fn a_drag_does_not_follow_a_placement_on_another_monitor() {
+        let mut drag = DragState::pressed(1, (1.0, 2.0), (1.0, 2.0));
+        drag.follow(Some(point(30.0, 40.0)));
+        assert_eq!(drag.end, (1.0, 2.0));
+    }
+
+    #[test]
+    fn a_finished_drag_does_not_follow_the_placement() {
+        let mut drag = DragState::pressed(0, (1.0, 2.0), (1.0, 2.0));
+        drag.active = false;
+        drag.follow(Some(point(30.0, 40.0)));
+        assert_eq!(drag.end, (1.0, 2.0));
     }
 }
