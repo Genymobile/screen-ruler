@@ -231,15 +231,69 @@ pub fn snap_to_boundary(
     radius: u32,
     band: u32,
 ) -> Option<(f32, f32)> {
+    let AxisSnaps {
+        pixel: (px, py),
+        x: sx,
+        y: sy,
+    } = snap_axes_at(edges, x, y, radius, band)?;
+    let snapped_x = sx.map(|sx| boundary::approach(image, Axis::Horizontal, py, px, sx));
+    let snapped_y = sy.map(|sy| boundary::approach(image, Axis::Vertical, px, py, sy));
+    Some((snapped_x.unwrap_or(x), snapped_y.unwrap_or(y)))
+}
+
+/// [`snap_to_boundary`] on one axis only, for a line that spans the other:
+/// along [`Axis::Horizontal`], the x of a vertical line, onto a vertical edge
+/// near `(x, y)`; along [`Axis::Vertical`], the y of a horizontal line, onto a
+/// horizontal edge. An edge that runs the other way is ignored however near
+/// it is, as the line could not lie on it.
+///
+/// `None` when no edge on that axis is in range, so the caller can tell a
+/// line that follows the cursor from one that snapped.
+pub fn snap_line_to_boundary(
+    edges: &EdgeMap,
+    image: &RgbaImage,
+    x: f32,
+    y: f32,
+    along: Axis,
+    radius: u32,
+    band: u32,
+) -> Option<f32> {
+    let AxisSnaps {
+        pixel: (px, py),
+        x: sx,
+        y: sy,
+    } = snap_axes_at(edges, x, y, radius, band)?;
+    match along {
+        Axis::Horizontal => sx.map(|sx| boundary::approach(image, along, py, px, sx)),
+        Axis::Vertical => sy.map(|sy| boundary::approach(image, along, px, py, sy)),
+    }
+}
+
+/// What [`snap_axes_at`] finds around a device-pixel position.
+struct AxisSnaps {
+    /// The pixel the position falls in, clamped onto the map: where the
+    /// boundaries are approached from.
+    pixel: (u32, u32),
+    /// The edge column x snaps onto, if any.
+    x: Option<u32>,
+    /// The edge row y snaps onto, if any.
+    y: Option<u32>,
+}
+
+/// [`snap_axes`] for a device-pixel position. `None` for an empty map, or
+/// when neither axis snaps.
+fn snap_axes_at(edges: &EdgeMap, x: f32, y: f32, radius: u32, band: u32) -> Option<AxisSnaps> {
     if edges.is_empty() {
         return None;
     }
     let px = (x.max(0.0) as u32).min(edges.width() - 1);
     let py = (y.max(0.0) as u32).min(edges.height() - 1);
     let (sx, sy) = snap_axes(edges, px, py, radius, band)?;
-    let snapped_x = sx.map(|sx| boundary::approach(image, Axis::Horizontal, py, px, sx));
-    let snapped_y = sy.map(|sy| boundary::approach(image, Axis::Vertical, px, py, sy));
-    Some((snapped_x.unwrap_or(x), snapped_y.unwrap_or(y)))
+    Some(AxisSnaps {
+        pixel: (px, py),
+        x: sx,
+        y: sy,
+    })
 }
 
 /// Nearest index within `radius` of `origin` (capped at `max`) that `hit`
@@ -903,6 +957,69 @@ mod tests {
         let edges = canny(&image);
         let (x, y) = snap_to_boundary(&edges, &image, 37.25, 50.75, 6, 1).unwrap();
         assert_eq!((x, y), (40.0, 50.75));
+    }
+
+    /// A box from (40, 50) to the far corner: a vertical edge at x = 40 and
+    /// a horizontal one at y = 50.
+    fn corner_box() -> RgbaImage {
+        boxed(100, 100, 40.0, 50.0, 100.0, 100.0)
+    }
+
+    #[test]
+    fn a_vertical_line_snaps_onto_a_vertical_edge() {
+        // Near the top-left corner, with both edges in range.
+        let image = corner_box();
+        let edges = canny(&image);
+        let x = snap_line_to_boundary(&edges, &image, 37.25, 52.5, Axis::Horizontal, 6, 1);
+        assert_eq!(x, Some(40.0));
+    }
+
+    #[test]
+    fn a_vertical_line_ignores_a_horizontal_edge() {
+        // Above the box: only the horizontal edge is in range.
+        let image = corner_box();
+        let edges = canny(&image);
+        let x = snap_line_to_boundary(&edges, &image, 60.5, 47.5, Axis::Horizontal, 6, 1);
+        assert_eq!(x, None);
+    }
+
+    #[test]
+    fn a_horizontal_line_snaps_onto_a_horizontal_edge() {
+        // Near the top-left corner, with both edges in range.
+        let image = corner_box();
+        let edges = canny(&image);
+        let y = snap_line_to_boundary(&edges, &image, 42.5, 47.25, Axis::Vertical, 6, 1);
+        assert_eq!(y, Some(50.0));
+    }
+
+    #[test]
+    fn a_horizontal_line_ignores_a_vertical_edge() {
+        // Left of the box: only the vertical edge is in range.
+        let image = corner_box();
+        let edges = canny(&image);
+        let y = snap_line_to_boundary(&edges, &image, 37.5, 70.5, Axis::Vertical, 6, 1);
+        assert_eq!(y, None);
+    }
+
+    #[test]
+    fn a_line_snaps_onto_a_fractional_boundary() {
+        // An antialiased edge between device pixels, at x = 40.3.
+        let image = boxed(100, 100, 40.3, 0.0, 100.0, 100.0);
+        let edges = canny(&image);
+        let x = snap_line_to_boundary(&edges, &image, 37.5, 50.5, Axis::Horizontal, 6, 1)
+            .expect("edge in range");
+        assert!(close(x, 40.3), "{x}");
+    }
+
+    #[test]
+    fn a_line_with_no_edge_in_range_does_not_snap() {
+        let image = boxed(100, 100, 40.0, 0.0, 100.0, 100.0);
+        let edges = canny(&image);
+        let far = snap_line_to_boundary(&edges, &image, 20.5, 50.5, Axis::Horizontal, 6, 1);
+        assert_eq!(far, None);
+        let blank = EdgeMap::from_ascii(&["....."; 5]);
+        let none = snap_line_to_boundary(&blank, &image, 2.5, 2.5, Axis::Vertical, 6, 1);
+        assert_eq!(none, None);
     }
 
     #[test]

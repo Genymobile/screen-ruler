@@ -13,16 +13,20 @@ export struct Dial {
     readout: string,
 }
 
-// Stroke paths for the mode icons, in a 30×30 box, in `Mode::ALL` order.
-// Dashed strokes are spelled out as segments: Slint paths cannot dash.
-component ModeIcon inherits Path {
-    in property <int> mode;
-
+// A stroke icon drawn in a 30×30 box.
+component Icon inherits Path {
     viewbox-x: 0;
     viewbox-y: 0;
     viewbox-width: 30;
     viewbox-height: 30;
     stroke-width: 1.5px;
+}
+
+// Stroke paths for the mode icons, in `Mode::ALL` order. Dashed strokes are
+// spelled out as segments: Slint paths cannot dash.
+component ModeIcon inherits Icon {
+    in property <int> mode;
+
     commands: [
         // Crosshair: a cross with end caps.
         "M15 6 L15 24 M6 15 L24 15 M12 6 L18 6 M12 24 L18 24 M6 12 L6 18 M24 12 L24 18",
@@ -40,8 +44,10 @@ component ModeIcon inherits Path {
 }
 
 export component ModeButton inherits Rectangle {
-    // A mode icon, or -1 to show `glyph` instead.
+    // A mode icon, or -1 to show `icon` instead, a stroke path in a 30×30
+    // box, or else `glyph`.
     in property <int> mode;
+    in property <string> icon;
     in property <string> glyph;
     in property <length> glyph-size: 15px;
     in property <bool> active;
@@ -74,7 +80,11 @@ export component ModeButton inherits Rectangle {
         mode: root.mode;
         stroke: root.active || touch.pressed ? Theme.accent : Theme.text;
     }
-    if root.mode < 0: Text {
+    if root.mode < 0 && root.icon != "": Icon {
+        commands: root.icon;
+        stroke: root.active || touch.pressed ? Theme.accent : Theme.text;
+    }
+    if root.mode < 0 && root.icon == "": Text {
         text: root.glyph;
         color: root.active || touch.pressed ? Theme.accent : Theme.text;
         font-size: root.glyph-size;
@@ -182,9 +192,14 @@ export component Panel inherits Rectangle {
     in property <[string]> mode-tooltips;
     in property <[Dial]> dials;
     in property <bool> help-visible;
+    // A guide is being placed, which lights the Guide button, and what a
+    // click on that button does.
+    in property <bool> placing-guide;
+    in property <string> guide-tooltip;
     callback mode-clicked(int);
     callback dial-changed(int, float);
     callback help-clicked();
+    callback guide-clicked();
 
     width: 408px;
     height: layout.preferred-height;
@@ -211,7 +226,19 @@ export component Panel inherits Rectangle {
                 clicked => { root.mode-clicked(index); }
             }
 
-            // Set apart from the modes: it toggles the help, not a tool.
+            // Set apart from the modes: a guide is placed in any of them,
+            // which it leaves as it is.
+            Rectangle { width: 8px; }
+            ModeButton {
+                mode: -1;
+                // A solid vertical guide across a dashed horizontal one.
+                icon: "M15 4 L15 26 M4 15 L7 15 M10 15 L13 15 M17 15 L20 15 M23 15 L26 15";
+                active: root.placing-guide;
+                tooltip: root.guide-tooltip;
+                clicked => { root.guide-clicked(); }
+            }
+
+            // Set apart from the tools: it toggles the help, not a tool.
             Rectangle { width: 8px; }
             ModeButton {
                 mode: -1;

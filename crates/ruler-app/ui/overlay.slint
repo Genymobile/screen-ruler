@@ -17,16 +17,19 @@ export struct Rays {
 }
 
 // Which kind of measurement an annotation is.
-export enum MarkKind { crosshair, rect, color, distance }
+export enum MarkKind { crosshair, rect, color, distance, guide }
 
 // One placed session annotation, flattened for Slint. `kind` picks which of
 // the fields apply: `crosshair` uses rays from x, y; `rect` uses x, y, width
 // and height; `color` uses radius and swatch at x, y, and `text` is its
-// notations, one per line; `distance` goes from x, y to bx, by. `text` and
+// notations, one per line; `distance` goes from x, y to bx, by; `guide` runs
+// across the window through x when `vertical`, else through y, and its label,
+// `text`, is anchored at chip-x, chip-y and kept inside the frame. `text` and
 // the chip fields place the measurement chip, except for `color`, which shows
 // its bubble instead.
 export struct AnnotationMark {
     kind: MarkKind,
+    vertical: bool,
     x: length,
     y: length,
     width: length,
@@ -44,6 +47,10 @@ export struct AnnotationMark {
     chip-y: length,
     chip-offset-x: length,
     chip-offset-y: length,
+    frame-x: length,
+    frame-y: length,
+    frame-width: length,
+    frame-height: length,
 }
 
 // A text chip that sits next to an anchor point, flipping to the other side
@@ -57,7 +64,8 @@ component Chip inherits Rectangle {
     in property <length> canvas-width;
     in property <length> canvas-height;
 
-    property <length> margin: 2px;
+    // Kept between the chip and the canvas edges.
+    out property <length> margin: 2px;
     property <length> desired-x: root.anchor-x + root.offset-x;
     property <length> desired-y: root.anchor-y + root.offset-y;
     property <length> flipped-x: root.desired-x + root.width + root.margin > root.canvas-width
@@ -431,6 +439,69 @@ component Distance {
     }
 }
 
+// A guide: a line across the whole element through `position`, its x when
+// `vertical`, else its y. 1 px of the guide colour, edged on each side with a
+// light, semi-transparent 1 px outline, so that it shows on dark screens as
+// well as light ones. `label`, when set, is anchored at label-x, label-y and
+// kept inside the frame: the Rust side puts it at the guide's far end, in
+// the window or in the image export's region. Sized to the canvas.
+//
+// A label too big for its frame, with its margins, is not shown: in an
+// export region too small to hold it, it would cover the content and be cut
+// off in the image, so the image leaves it out. The window always holds it.
+// Decided here, as only Slint knows the label's rendered size.
+component GuideLine {
+    in property <bool> vertical;
+    in property <length> position;
+    in property <string> label;
+    in property <length> label-x;
+    in property <length> label-y;
+    in property <length> frame-x;
+    in property <length> frame-y;
+    in property <length> frame-width;
+    in property <length> frame-height;
+
+    Rectangle {
+        x: root.vertical ? root.position - 1px : 0;
+        y: root.vertical ? 0 : root.position - 1px;
+        width: root.vertical ? 3px : root.width;
+        height: root.vertical ? root.height : 3px;
+        background: Theme.guide-outline;
+    }
+    Rectangle {
+        x: root.vertical ? root.position : 0;
+        y: root.vertical ? 0 : root.position;
+        width: root.vertical ? 1px : root.width;
+        height: root.vertical ? root.height : 1px;
+        background: Theme.guide;
+    }
+
+    // The chip's size depends on its text only, never on whether it shows,
+    // so deciding from it whether to show it makes no binding loop.
+    property <bool> fits: chip.width + 2 * chip.margin <= root.frame-width
+        && chip.height + 2 * chip.margin <= root.frame-height;
+
+    // The chip is placed in the frame's own px. Anchored on the frame's far
+    // edge, it flips back inside, beside the guide.
+    Rectangle {
+        x: root.frame-x;
+        y: root.frame-y;
+        width: root.frame-width;
+        height: root.frame-height;
+        visible: root.fits;
+
+        chip := Chip {
+            text: root.label;
+            anchor-x: root.label-x - root.frame-x;
+            anchor-y: root.label-y - root.frame-y;
+            offset-x: 6px;
+            offset-y: 6px;
+            canvas-width: parent.width;
+            canvas-height: parent.height;
+        }
+    }
+}
+
 // One placed annotation, drawn like the live mark it was placed from.
 component Annotation {
     in property <AnnotationMark> mark;
@@ -475,7 +546,20 @@ component Annotation {
         dx: root.mark.dx;
         dy: root.mark.dy;
     }
-    if root.mark.kind != MarkKind.color: Chip {
+    if root.mark.kind == MarkKind.guide: GuideLine {
+        width: 100%;
+        height: 100%;
+        vertical: root.mark.vertical;
+        position: root.mark.vertical ? root.mark.x : root.mark.y;
+        label: root.mark.text;
+        label-x: root.mark.chip-x;
+        label-y: root.mark.chip-y;
+        frame-x: root.mark.frame-x;
+        frame-y: root.mark.frame-y;
+        frame-width: root.mark.frame-width;
+        frame-height: root.mark.frame-height;
+    }
+    if root.mark.kind != MarkKind.color && root.mark.kind != MarkKind.guide: Chip {
         text: root.mark.text;
         anchor-x: root.mark.chip-x;
         anchor-y: root.mark.chip-y;
@@ -528,6 +612,13 @@ export component Overlay inherits Window {
     in property <length> rect-width;
     in property <length> rect-height;
 
+    // The preview of the guide being placed: through guide-position, its x
+    // when vertical, else its y. Faint until it snaps onto an edge.
+    in property <bool> show-guide;
+    in property <bool> guide-vertical;
+    in property <length> guide-position;
+    in property <bool> guide-snapped;
+
     // The placement marker in the snapping modes, and whether it snapped.
     in property <bool> show-snap;
     in property <bool> snap-snapped;
@@ -570,6 +661,10 @@ export component Overlay inherits Window {
     in property <float> prompt-progress;
     // The image export is waiting for a drag or a click, which lights IMG.
     in property <bool> export-armed;
+    // A guide is being placed, which lights the Guide button, and what a
+    // click on that button does.
+    in property <bool> placing-guide;
+    in property <string> guide-tooltip;
     // Set while the image export takes its snapshot: only the screenshot and
     // the placed annotations are drawn.
     in property <bool> snapshot;
@@ -592,6 +687,7 @@ export component Overlay inherits Window {
     callback session-released();
     callback markdown-clicked();
     callback image-clicked();
+    callback guide-clicked();
 
     callback pointer-moved(length, length);
     callback pointer-pressed(length, length);
@@ -721,6 +817,14 @@ export component Overlay inherits Window {
                     radius: root.color-radius;
                 }
 
+                if root.show-guide: GuideLine {
+                    width: 100%;
+                    height: 100%;
+                    vertical: root.guide-vertical;
+                    position: root.guide-position;
+                    opacity: root.guide-snapped ? 1 : 0.6;
+                }
+
                 if root.show-distance: Distance {
                     width: 100%;
                     height: 100%;
@@ -800,6 +904,9 @@ export component Overlay inherits Window {
                     dial-changed(index, value) => { root.dial-changed(index, value); }
                     help-visible: root.help-visible;
                     help-clicked => { root.help-clicked(); }
+                    placing-guide: root.placing-guide;
+                    guide-tooltip: root.guide-tooltip;
+                    guide-clicked => { root.guide-clicked(); }
                 }
 
                 // Session controls in the top-left corner, apart from the

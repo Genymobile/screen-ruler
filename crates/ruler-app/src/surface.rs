@@ -6,12 +6,13 @@
 use std::sync::Arc;
 
 use image::RgbaImage;
-use ruler_core::boundary::Bounds;
+use ruler_core::boundary::{Axis, Bounds};
 use ruler_core::color::{KernelCache, Sample};
 use ruler_core::edges::EdgeMap;
 use ruler_core::geometry::{scale_from_widths, MonitorGeometry, Rect};
 use ruler_core::measure::{self, PixelRect};
 use ruler_core::regions::RegionMap;
+use ruler_core::state::Orientation;
 
 /// Crosshair ray lengths from the cursor to the nearest edge, logical px.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -102,17 +103,48 @@ impl Surface {
     /// its own, which is what makes dragging onto a UI border predictable.
     pub fn snap(&self, x: f32, y: f32, radius: f32) -> Option<(f32, f32)> {
         let edges = self.edges.as_ref()?;
+        let (radius, band) = self.snap_reach(radius)?;
+        let (ix, iy) = self.geometry.logical_to_image(x, y);
+        let (sx, sy) = measure::snap_to_boundary(edges, &self.image, ix, iy, radius, band)?;
+        Some(self.geometry.image_to_logical(sx, sy))
+    }
+
+    /// Where a guide through a logical point snaps, within `radius` logical
+    /// px: the x of a vertical guide onto a vertical edge, the y of a
+    /// horizontal guide onto a horizontal edge.
+    ///
+    /// `None` when no such edge is in range (or the edge map is not ready):
+    /// the guide then follows the cursor.
+    pub fn snap_guide(&self, orientation: Orientation, x: f32, y: f32, radius: f32) -> Option<f32> {
+        let edges = self.edges.as_ref()?;
+        let (radius, band) = self.snap_reach(radius)?;
+        let (ix, iy) = self.geometry.logical_to_image(x, y);
+        // A vertical guide moves along a row, in x; a horizontal one along a
+        // column, in y.
+        let along = match orientation {
+            Orientation::Vertical => Axis::Horizontal,
+            Orientation::Horizontal => Axis::Vertical,
+        };
+        let snapped =
+            measure::snap_line_to_boundary(edges, &self.image, ix, iy, along, radius, band)?;
+        Some(match orientation {
+            Orientation::Vertical => self.geometry.image_to_logical(snapped, iy).0,
+            Orientation::Horizontal => self.geometry.image_to_logical(ix, snapped).1,
+        })
+    }
+
+    /// A snap radius in logical px as the image px search reach: the radius,
+    /// and the perpendicular band, which grows with density so snapping feels
+    /// the same on a 2x panel as on a 1x one. `None` for a radius that never
+    /// snaps.
+    fn snap_reach(&self, radius: f32) -> Option<(u32, u32)> {
         if radius <= 0.0 {
             return None;
         }
-        let (ix, iy) = self.geometry.logical_to_image(x, y);
         let scale = self.geometry.sanitised_scale();
         let radius = (radius * scale).ceil() as u32;
-        // The perpendicular search band grows with density, so snapping
-        // feels the same on a 2x panel as on a 1x one.
         let band = scale.ceil().max(1.0) as u32;
-        let (sx, sy) = measure::snap_to_boundary(edges, &self.image, ix, iy, radius, band)?;
-        Some(self.geometry.image_to_logical(sx, sy))
+        Some((radius, band))
     }
 
     /// Bounding box of the UI container under a logical point.
@@ -264,6 +296,35 @@ mod tests {
         let s = with_column(surface(40, 40, 2.0), 20);
         let (x, _) = s.snap(6.0, 5.0, 5.0).expect("edge in range");
         assert_eq!(x, 10.0);
+    }
+
+    #[test]
+    fn a_vertical_guide_snaps_in_logical_px_onto_a_vertical_edge() {
+        // At 2x, the edge column at image x = 20 is logical x = 10.
+        let s = with_column(surface(40, 40, 2.0), 20);
+        assert_eq!(
+            s.snap_guide(Orientation::Vertical, 7.0, 5.0, 5.0),
+            Some(10.0)
+        );
+    }
+
+    #[test]
+    fn a_guide_with_its_edge_out_of_range_does_not_snap() {
+        // At 2x, the edge at logical x = 10 is 8 logical px from x = 2.
+        let s = with_column(surface(40, 40, 2.0), 20);
+        assert_eq!(s.snap_guide(Orientation::Vertical, 2.0, 5.0, 5.0), None);
+    }
+
+    #[test]
+    fn a_horizontal_guide_ignores_a_vertical_edge() {
+        let s = with_column(surface(40, 40, 1.0), 20);
+        assert_eq!(s.snap_guide(Orientation::Horizontal, 19.0, 10.0, 5.0), None);
+    }
+
+    #[test]
+    fn a_guide_waits_for_the_edge_map() {
+        let s = surface(40, 40, 1.0);
+        assert_eq!(s.snap_guide(Orientation::Vertical, 5.0, 5.0, 5.0), None);
     }
 
     #[test]

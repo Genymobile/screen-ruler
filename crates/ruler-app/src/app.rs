@@ -19,8 +19,9 @@ use ruler_core::color::{KernelCache, Sample};
 use ruler_core::edges;
 use ruler_core::geometry::{Point, Rect};
 use ruler_core::state::{
-    format_distance, format_size, shows_delta_breakdown, Annotation, AnnotationKind, Command,
-    Control, Destructive, DragState, Mode, RulerState, HELP_FADE, MODE_COUNT,
+    format_distance, format_guide, format_size, shows_delta_breakdown, Annotation, AnnotationKind,
+    Command, Control, Destructive, DragState, GuidePlacement, Mode, Orientation, RulerState,
+    HELP_FADE, MODE_COUNT,
 };
 use slint::platform::Key;
 use slint::winit_030::WinitWindowAccessor;
@@ -67,6 +68,10 @@ pub struct App {
     /// Where each window sits in the desktop's frame, by monitor, taken when
     /// an export press starts: what lets the export region span screens.
     export_layout: Vec<Option<Placement>>,
+    /// The region whose image is being made, from its request until its copy
+    /// ends. The export has disarmed by then, but the guide labels must stay
+    /// where the drag put them until the snapshot is taken.
+    image_region: Option<Rect>,
     wheel: Wheel,
     /// Sampling kernels, cached per radius.
     kernels: KernelCache,
@@ -112,6 +117,7 @@ impl App {
             press: None,
             previous_drag: None,
             export_layout: Vec::new(),
+            image_region: None,
             wheel: Wheel::default(),
             kernels: KernelCache::new(),
             thresholds,
@@ -180,12 +186,22 @@ impl App {
     }
 
     /// Recomputes what the current mode derives from the pointer: the
-    /// snapped point and the container under it.
+    /// snapped point and the container under it, and where the guide being
+    /// placed would land.
     fn refresh_derived(&mut self) {
         let Some(pointer) = self.state.pointer else {
             return;
         };
         let surface = &self.surfaces[pointer.monitor];
+        if let Some(guide) = &mut self.state.guide {
+            let snapped = surface.snap_guide(
+                guide.orientation,
+                pointer.x,
+                pointer.y,
+                self.state.snap_distance,
+            );
+            guide.follow(pointer, snapped);
+        }
         self.state.snapped = self
             .state
             .mode
@@ -235,21 +251,27 @@ impl App {
         // Starting a measurement is a sign the help has been read.
         self.dismiss_help();
         self.press = Some((monitor, x, y));
-        if self.state.export_armed {
-            // The region is the screens' own pixels, so nothing snaps.
-            self.state.export_drag = DragState::pressed(monitor, (x, y), (x, y));
-            self.export_layout = self.lay_out_export(monitor);
-            self.render();
-        } else if self.state.mode.is_rect_selection() {
-            // Kept aside: if this press turns out to be a click, it confirms
-            // the selection a previous drag left rather than starting anew.
-            self.previous_drag = Some(self.state.drag);
-            let start = self
-                .placement()
-                .filter(|p| p.monitor == monitor)
-                .map_or((x, y), |p| (p.x, p.y));
-            self.state.drag = DragState::pressed(monitor, start, (x, y));
-            self.render();
+        match press_target(&self.state) {
+            PressTarget::Export => {
+                // The region is the screens' own pixels, so nothing snaps.
+                self.state.export_drag = DragState::pressed(monitor, (x, y), (x, y));
+                self.export_layout = self.lay_out_export(monitor);
+                self.render();
+            }
+            PressTarget::Drag => {
+                // Kept aside: if this press turns out to be a click, it
+                // confirms the selection a previous drag left rather than
+                // starting anew.
+                self.previous_drag = Some(self.state.drag);
+                let start = self
+                    .placement()
+                    .filter(|p| p.monitor == monitor)
+                    .map_or((x, y), |p| (p.x, p.y));
+                self.state.drag = DragState::pressed(monitor, start, (x, y));
+                self.render();
+            }
+            // Both act on the release.
+            PressTarget::Guide | PressTarget::Click => {}
         }
     }
 
@@ -260,12 +282,12 @@ impl App {
         // Acting on release, not press: a click is only a click once the
         // button comes back up without the pointer having travelled.
         let click = pressed_on == monitor && input::is_click((px, py), (x, y));
-        if self.state.export_armed {
-            self.finish_export(click);
-        } else if self.state.mode.is_rect_selection() {
-            self.finish_drag(click);
-        } else if click {
-            self.click(monitor, x, y);
+        match press_target(&self.state) {
+            PressTarget::Export => self.finish_export(click),
+            PressTarget::Drag => self.finish_drag(click),
+            PressTarget::Guide if click => self.state.place_guide(monitor),
+            PressTarget::Click if click => self.click(monitor, x, y),
+            PressTarget::Guide | PressTarget::Click => {}
         }
         self.process_commands();
         self.render();
@@ -432,13 +454,9 @@ impl App {
         }
     }
 
-    /// Places an annotation of the current mode at `at`.
+    /// Places an annotation at `at`.
     fn place(&mut self, at: Point, kind: AnnotationKind) {
-        self.state.add_annotation(Annotation {
-            at,
-            mode: self.state.mode,
-            kind,
-        });
+        self.state.add_annotation(Annotation { at, kind });
     }
 
     /// Places a rectangle annotation, if it is [`placeable`].
@@ -454,6 +472,7 @@ impl App {
         let kind = AnnotationKind::Rect {
             width: rect.width,
             height: rect.height,
+            mode: self.state.mode,
         };
         self.place(at, kind);
     }
@@ -464,34 +483,55 @@ impl App {
         if self.state.session {
             self.request_destructive(via);
         } else {
-            self.state.set_session(true);
+            self.state.enter_session();
             // A press, a drag or a selection waiting for its confirming click
             // belongs to quick mode: finished in the session, it would place
             // an annotation, and a selection would linger with a hint about
             // copying and quitting.
             self.cancel_drag();
-            self.state
-                .show_feedback("Session mode: measurements stay on screen");
         }
+    }
+
+    /// Starts placing a guide, or turns the one being placed: G and the
+    /// Guide button. From quick mode this enters the session first.
+    fn start_or_turn_guide(&mut self) {
+        if self.state.guide.is_none() {
+            // A press, a drag or a selection belongs to what came before:
+            // released now, it would finish that instead of placing the guide.
+            self.cancel_drag();
+        }
+        self.state.start_or_turn_guide();
+        self.refresh_derived();
+    }
+
+    fn guide_clicked(&mut self) {
+        self.start_or_turn_guide();
+        self.process_commands();
+        self.render();
     }
 
     /// Runs a destructive action, or starts holding it when it has to be
     /// held to confirm.
     fn request_destructive(&mut self, action: Destructive) {
-        self.cancel_drag_if_session_or_export_ends(|state| state.request_destructive(action));
+        self.cancel_drag_if_session_export_or_guide_ends(|state| state.request_destructive(action));
     }
 
-    /// Runs `change`, which may leave the session or disarm the image
-    /// export. If it does either, the press in progress goes too: released in
-    /// quick mode, it would leave a selection behind, or copy and quit, and
-    /// released with the export disarmed, it would place an annotation.
-    fn cancel_drag_if_session_or_export_ends<R>(
+    /// Runs `change`, which may leave the session, disarm the image export
+    /// or cancel the guide being placed. If it does any of these, the press
+    /// in progress goes too: released in quick mode, it would leave a
+    /// selection behind, or copy and quit, and released with the export
+    /// disarmed or the guide cancelled, it would place an annotation.
+    fn cancel_drag_if_session_export_or_guide_ends<R>(
         &mut self,
         change: impl FnOnce(&mut RulerState) -> R,
     ) -> R {
         let (session, armed) = (self.state.session, self.state.export_armed);
+        let placing = self.state.guide.is_some();
         let result = change(&mut self.state);
-        if self.state.session != session || (armed && !self.state.export_armed) {
+        if self.state.session != session
+            || (armed && !self.state.export_armed)
+            || (placing && self.state.guide.is_none())
+        {
             self.cancel_drag();
         }
         result
@@ -508,7 +548,9 @@ impl App {
     /// Confirms a discard once it has been held long enough, on the frame
     /// timer.
     fn advance_hold(&mut self) {
-        self.cancel_drag_if_session_or_export_ends(|state| state.advance_hold(Instant::now()));
+        self.cancel_drag_if_session_export_or_guide_ends(|state| {
+            state.advance_hold(Instant::now())
+        });
         self.process_commands();
     }
 
@@ -551,14 +593,14 @@ impl App {
     /// Switches mode, which disarms the image export: the number keys and
     /// the mode buttons.
     fn set_mode(&mut self, mode: Mode) {
-        self.cancel_drag_if_session_or_export_ends(|state| state.set_mode(mode));
+        self.cancel_drag_if_session_export_or_guide_ends(|state| state.set_mode(mode));
         self.refresh_derived();
     }
 
     /// Undoes the last annotation, which disarms the image export when it
     /// leaves none. Returns false when there is nothing to undo.
     fn undo(&mut self) -> bool {
-        self.cancel_drag_if_session_or_export_ends(RulerState::undo)
+        self.cancel_drag_if_session_export_or_guide_ends(RulerState::undo)
     }
 
     fn mode_clicked(&mut self, index: usize) {
@@ -592,7 +634,7 @@ impl App {
     }
 
     fn dial_changed(&mut self, index: usize, value: f32) {
-        if let Some(&control) = self.state.mode.controls().get(index) {
+        if let Some(&control) = self.state.controls().get(index) {
             self.state.set_control_value(control, value.round());
             self.refresh_derived();
             self.process_commands();
@@ -622,14 +664,16 @@ impl App {
         // copying the Markdown.
         let exports = ctrl && shift && self.state.session && is_c;
         let copies = ctrl && !exports && is_c;
+        let guides = !ctrl && text.eq_ignore_ascii_case("g");
 
         // A repeat must neither restart a hold, which would then never
         // complete, nor run an action again: with nothing to lose, a held
         // Tab would toggle the session on and off, and a held Esc would
         // leave the session, then quit. A held Ctrl+C would copy again and
-        // again, and a held Ctrl+Shift+C would arm and disarm the export.
+        // again, a held Ctrl+Shift+C would arm and disarm the export, and a
+        // held G would spin the guide between vertical and horizontal.
         let discards = is(Key::Tab) || is(Key::Escape) || quits;
-        if repeat && (discards || copies || exports) {
+        if repeat && (discards || copies || exports || guides) {
             return true;
         }
 
@@ -637,21 +681,23 @@ impl App {
             self.set_mode(mode);
             true
         } else if is(Key::Escape) {
-            // Steps back one level at a time: the image export, a drag in
-            // progress, a half-placed distance or a pending selection before
-            // leaving.
-            if self.state.export_armed {
-                self.cancel_drag();
-                self.state.cancel_export();
-            } else if self.state.drag.active {
-                self.cancel_drag();
-            } else if self.state.distance_anchor.is_some() {
-                self.state.distance_anchor = None;
-            } else if self.state.drag.has_selection {
-                self.state.drag.has_selection = false;
-            } else {
-                self.request_destructive(Destructive::Escape);
+            match escape_step(&self.state) {
+                EscapeStep::CancelGuide => {
+                    self.cancel_drag();
+                    self.state.cancel_guide();
+                }
+                EscapeStep::CancelExport => {
+                    self.cancel_drag();
+                    self.state.cancel_export();
+                }
+                EscapeStep::CancelDrag => self.cancel_drag(),
+                EscapeStep::DropAnchor => self.state.distance_anchor = None,
+                EscapeStep::DropSelection => self.state.drag.has_selection = false,
+                EscapeStep::Discard => self.request_destructive(Destructive::Escape),
             }
+            true
+        } else if guides {
+            self.start_or_turn_guide();
             true
         } else if is(Key::Tab) {
             self.toggle_session(Destructive::ToggleSession);
@@ -743,6 +789,7 @@ impl App {
     /// change handlers that call `with_app`: taken while the app is borrowed,
     /// as it is here, the snapshot would panic.
     fn schedule_image_copy(&mut self, rect: Rect) {
+        self.image_region = Some(rect);
         // `export::composite` then uses the start screen alone.
         if export::leaves_out_overlapping_screens(rect, &self.export_layout) {
             eprintln!(
@@ -783,6 +830,7 @@ impl App {
     /// Copies the export image, or reports why there is none, and quits,
     /// unless that failed: a session then stays open with the message.
     fn copy_image_and_quit(&mut self, image: Result<RgbaImage, String>) {
+        self.image_region = None;
         let failure = match image {
             Ok(image) => report_copy(clipboard::copy_image(&image), Payload::Png),
             Err(e) => Some(report_image_failure(&e)),
@@ -912,6 +960,31 @@ impl App {
                 live.hint = Some(
                     "Drag a region or click a screen to copy it as an image, then quit · Esc to cancel",
                 );
+            }
+            return live;
+        }
+
+        // While a guide is placed, its preview replaces the measurement: the
+        // next click is the guide's.
+        if let Some(guide) = self.state.guide {
+            if let Some(at) = guide.at.filter(|at| hovered && at.monitor == monitor) {
+                let position = guide.orientation.position(at);
+                live.guide = Some(GuidePreview {
+                    orientation: guide.orientation,
+                    position,
+                    snapped: guide.snapped,
+                });
+                live.chip = Some((format_guide(guide.orientation, position), at.x, at.y));
+            }
+            if monitor == self.state.active_monitor {
+                live.hint = Some(match guide.orientation {
+                    Orientation::Vertical => {
+                        "Click to place the guide · G to turn it horizontal · Esc to cancel"
+                    }
+                    Orientation::Horizontal => {
+                        "Click to place the guide · G to turn it vertical · Esc to cancel"
+                    }
+                });
             }
             return live;
         }
@@ -1077,6 +1150,13 @@ impl App {
                 window.set_color_text(color.text.clone());
             }
 
+            window.set_show_guide(live.guide.is_some());
+            if let Some(guide) = live.guide {
+                window.set_guide_vertical(guide.orientation == Orientation::Vertical);
+                window.set_guide_position(guide.position);
+                window.set_guide_snapped(guide.snapped);
+            }
+
             window.set_show_distance(live.distance.is_some());
             if let Some(distance) = &live.distance {
                 window.set_distance_ax(distance.a.0);
@@ -1103,15 +1183,20 @@ impl App {
 
             window.set_session(self.state.session);
             window.set_export_armed(self.state.export_armed);
-            sync(
-                &self.annotation_models[monitor],
-                self.state
-                    .annotations
-                    .iter()
-                    .filter(|a| a.at.monitor == monitor)
-                    .map(annotation_mark)
-                    .collect(),
-            );
+            window.set_placing_guide(self.state.guide.is_some());
+            window.set_guide_tooltip(guide_tooltip(self.state.guide).into());
+            if let Some(screen) = self.window_rect(monitor) {
+                let region = self.export_region_on(monitor);
+                sync(
+                    &self.annotation_models[monitor],
+                    self.state
+                        .annotations
+                        .iter()
+                        .filter(|a| a.at.monitor == monitor)
+                        .map(|a| annotation_mark(a, screen, region))
+                        .collect(),
+                );
+            }
             window.set_prompt_text(prompt.into());
             window.set_prompt_progress(progress);
             window.set_feedback_text(feedback.as_str().into());
@@ -1131,10 +1216,10 @@ impl App {
         }
     }
 
-    /// The current mode's dials, as the panel shows them.
+    /// The dials in effect, as the panel shows them: the current mode's, or
+    /// a guide's while one is placed.
     fn dials(&self) -> Vec<Dial> {
         self.state
-            .mode
             .controls()
             .iter()
             .map(|&control| {
@@ -1167,6 +1252,19 @@ impl App {
             width: size.width,
             height: size.height,
         })
+    }
+
+    /// The image export's region on `monitor`'s window, in its logical px,
+    /// while one is dragged or its image is being made: where the guides that
+    /// cross it put their labels, so that the labels are in the image.
+    fn export_region_on(&self, monitor: usize) -> Option<Rect> {
+        let dragged = self
+            .state
+            .export_armed
+            .then(|| self.state.export_drag.rect())
+            .flatten();
+        let region = self.image_region.or(dragged)?;
+        export::region_on(region, &self.export_layout, monitor)
     }
 
     fn window_logical_width(&self, monitor: usize) -> Option<f32> {
@@ -1264,6 +1362,65 @@ impl App {
     }
 }
 
+/// What the left button acts on, from its press to its release.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PressTarget {
+    /// The armed image export: a drag picks a region, a click a screen.
+    Export,
+    /// The guide being placed: a click places it, whatever the mode.
+    Guide,
+    /// A rectangle mode's drag.
+    Drag,
+    /// A click mode's measurement.
+    Click,
+}
+
+/// What a press acts on now. The export and the guide come before the mode:
+/// each takes the next click over from it until it is done or cancelled.
+fn press_target(state: &RulerState) -> PressTarget {
+    if state.export_armed {
+        PressTarget::Export
+    } else if state.guide.is_some() {
+        PressTarget::Guide
+    } else if state.mode.is_rect_selection() {
+        PressTarget::Drag
+    } else {
+        PressTarget::Click
+    }
+}
+
+/// What one press of Esc undoes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EscapeStep {
+    CancelGuide,
+    CancelExport,
+    CancelDrag,
+    DropAnchor,
+    DropSelection,
+    /// Leave the session, or quit: held to confirm when that would discard
+    /// annotations.
+    Discard,
+}
+
+/// Esc steps back one level at a time: the guide being placed, the image
+/// export, a drag in progress, a half-placed distance or a pending selection,
+/// before leaving.
+fn escape_step(state: &RulerState) -> EscapeStep {
+    if state.guide.is_some() {
+        EscapeStep::CancelGuide
+    } else if state.export_armed {
+        EscapeStep::CancelExport
+    } else if state.drag.active {
+        EscapeStep::CancelDrag
+    } else if state.distance_anchor.is_some() {
+        EscapeStep::DropAnchor
+    } else if state.drag.has_selection {
+        EscapeStep::DropSelection
+    } else {
+        EscapeStep::Discard
+    }
+}
+
 /// Snapshots `window` with only its screenshot and placed annotations drawn,
 /// and cuts `rect`, its part of the export region, out of it at the
 /// resolution of the screen's capture, `capture_size` device px.
@@ -1298,6 +1455,7 @@ fn wire(window: &Overlay, monitor: usize) {
     window.on_session_released(|| with_app(App::release_destructive));
     window.on_markdown_clicked(|| with_app(App::markdown_clicked));
     window.on_image_clicked(|| with_app(App::image_clicked));
+    window.on_guide_clicked(|| with_app(App::guide_clicked));
     window.on_key(|text, ctrl, shift, repeat| {
         let mut handled = false;
         with_app(|app| handled = app.key(&text, ctrl, shift, repeat));
@@ -1394,6 +1552,11 @@ fn help_lines(mode: Mode, session: bool) -> Vec<SharedString> {
             }
         }
     };
+    let guide = if session {
+        "G — place a guide across the screen  ·  G again turns it  ·  Esc cancels"
+    } else {
+        "G — place a guide across the screen, in session mode"
+    };
     let (copy, undo_or_session, leave) = if session {
         (
             "Ctrl+C — copy all annotations as Markdown, then quit",
@@ -1420,8 +1583,9 @@ fn help_lines(mode: Mode, session: bool) -> Vec<SharedString> {
         );
     }
     lines.extend([
+        guide.into(),
         undo_or_session.into(),
-        "Wheel — adjust the first slider".into(),
+        "Wheel — adjust the first slider: the snap distance while placing a guide".into(),
         "? or H — toggle this help (hover it to hide it)".into(),
         leave.into(),
     ]);
@@ -1429,8 +1593,10 @@ fn help_lines(mode: Mode, session: bool) -> Vec<SharedString> {
 }
 
 /// A placed annotation as its window draws it: the same marks and chip
-/// as the live measurement it was placed from.
-fn annotation_mark(annotation: &Annotation) -> AnnotationMark {
+/// as the live measurement it was placed from. `screen` is the whole window
+/// and `region` the image export's region on it, if any, both in its logical
+/// px, which place a guide's label (see [`guide_label`]).
+fn annotation_mark(annotation: &Annotation, screen: Rect, region: Option<Rect>) -> AnnotationMark {
     let (x, y) = (annotation.at.x, annotation.at.y);
     let mut mark = AnnotationMark {
         x,
@@ -1457,7 +1623,7 @@ fn annotation_mark(annotation: &Annotation) -> AnnotationMark {
                 east: east - x,
             };
         }
-        AnnotationKind::Rect { width, height } => {
+        AnnotationKind::Rect { width, height, .. } => {
             mark.kind = MarkKind::Rect;
             mark.text = annotation.measurement_text().into();
             mark.width = *width;
@@ -1480,8 +1646,86 @@ fn annotation_mark(annotation: &Annotation) -> AnnotationMark {
             (mark.chip_x, mark.chip_y) = distance.mid;
             (mark.chip_offset_x, mark.chip_offset_y) = distance.chip_offset;
         }
+        AnnotationKind::Guide { orientation } => {
+            let label = guide_label(annotation.at, *orientation, screen, region);
+            mark.kind = MarkKind::Guide;
+            mark.text = annotation.measurement_text().into();
+            mark.vertical = *orientation == Orientation::Vertical;
+            (mark.chip_x, mark.chip_y) = label.anchor;
+            mark.frame_x = label.frame.x;
+            mark.frame_y = label.frame.y;
+            mark.frame_width = label.frame.width;
+            mark.frame_height = label.frame.height;
+        }
     }
     mark
+}
+
+/// The Guide button's tooltip: what a click on it does now, which is what G
+/// does.
+fn guide_tooltip(guide: Option<GuidePlacement>) -> &'static str {
+    match guide.map(|guide| guide.orientation) {
+        None => "Guide: place a line across the screen  (G)",
+        Some(Orientation::Vertical) => "Turn the guide horizontal  (G)",
+        Some(Orientation::Horizontal) => "Turn the guide vertical  (G)",
+    }
+}
+
+/// Where a placed guide's label goes: its anchor, and the frame the label
+/// is kept inside, in its window's logical px.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct GuideLabel {
+    anchor: (f32, f32),
+    frame: Rect,
+}
+
+/// A guide's label sits at the far end of the guide within its frame: the
+/// bottom of a vertical guide and the right end of a horizontal one, away
+/// from the controls along the top.
+///
+/// The frame is the whole window, `screen`, unless the image export's
+/// `region` on that window crosses the guide: it is then the part of the
+/// region on the window, so that the label is in the image. A region under a
+/// pixel on a side is a click, which exports the whole screen, so it changes
+/// nothing. A label too big for the region's part is not shown, so the image
+/// leaves it out: `GuideLine` (`overlay.slint`) decides, as it alone knows
+/// the label's size.
+fn guide_label(
+    at: Point,
+    orientation: Orientation,
+    screen: Rect,
+    region: Option<Rect>,
+) -> GuideLabel {
+    let position = orientation.position(at);
+    let crosses = |frame: &Rect| match orientation {
+        Orientation::Vertical => frame.x <= position && position < frame.x + frame.width,
+        Orientation::Horizontal => frame.y <= position && position < frame.y + frame.height,
+    };
+    let frame = region
+        .and_then(|region| overlap(region, screen))
+        .filter(|frame| frame.width >= 1.0 && frame.height >= 1.0)
+        .filter(crosses)
+        .unwrap_or(screen);
+    let anchor = match orientation {
+        Orientation::Vertical => (position, frame.y + frame.height),
+        Orientation::Horizontal => (frame.x + frame.width, position),
+    };
+    GuideLabel { anchor, frame }
+}
+
+/// The part of `a` inside `b`, two rects on one window, or `None` when they
+/// do not overlap.
+fn overlap(a: Rect, b: Rect) -> Option<Rect> {
+    let (left, top) = (a.x.max(b.x), a.y.max(b.y));
+    let right = (a.x + a.width).min(b.x + b.width);
+    let bottom = (a.y + a.height).min(b.y + b.height);
+    (right > left && bottom > top).then_some(Rect {
+        monitor: a.monitor,
+        x: left,
+        y: top,
+        width: right - left,
+        height: bottom - top,
+    })
 }
 
 /// The colour of `sample`, for its swatch.
@@ -1504,6 +1748,7 @@ fn placeable(rect: &Rect) -> bool {
 /// The live marks one window shows, in its logical px.
 struct Live {
     crosshair: Option<(f32, f32, LogicalRays)>,
+    guide: Option<GuidePreview>,
     rect: Option<Rect>,
     /// Whether the placement marker below is pulled onto an edge.
     snapped: bool,
@@ -1521,6 +1766,7 @@ impl Default for Live {
     fn default() -> Self {
         Self {
             crosshair: None,
+            guide: None,
             rect: None,
             snapped: false,
             snap: None,
@@ -1535,6 +1781,15 @@ impl Default for Live {
 
 /// The chip's usual place: just below and right of its anchor.
 const CHIP_OFFSET: (f32, f32) = (14.0, 4.0);
+
+/// The guide being placed, as its preview line shows it.
+struct GuidePreview {
+    orientation: Orientation,
+    /// Its x when vertical, its y when horizontal.
+    position: f32,
+    /// Whether it was pulled onto an edge.
+    snapped: bool,
+}
 
 struct ColorMark {
     x: f32,
@@ -1603,12 +1858,30 @@ mod tests {
         Point { monitor: 0, x, y }
     }
 
+    fn rect(x: f32, y: f32, width: f32, height: f32) -> Rect {
+        Rect {
+            monitor: 0,
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    /// A 1920 × 1080 window.
+    const SCREEN: Rect = Rect {
+        monitor: 0,
+        x: 0.0,
+        y: 0.0,
+        width: 1920.0,
+        height: 1080.0,
+    };
+
     #[test]
     fn a_placed_crosshair_draws_the_rays_it_was_measured_with() {
         // Stored as ray endpoints, drawn as lengths from the cursor.
         let annotation = Annotation {
             at: at(100.0, 50.0),
-            mode: Mode::Crosshair,
             kind: AnnotationKind::Crosshair {
                 north: 30.0,
                 south: 80.0,
@@ -1616,7 +1889,7 @@ mod tests {
                 east: 150.0,
             },
         };
-        let mark = annotation_mark(&annotation);
+        let mark = annotation_mark(&annotation, SCREEN, None);
         assert_eq!(mark.kind, MarkKind::Crosshair);
         assert_eq!((mark.rays.north, mark.rays.south), (20.0, 30.0));
         assert_eq!((mark.rays.west, mark.rays.east), (40.0, 50.0));
@@ -1628,13 +1901,12 @@ mod tests {
     fn a_placed_distance_puts_its_chip_off_the_middle_of_the_line() {
         let annotation = Annotation {
             at: at(0.0, 0.0),
-            mode: Mode::Distance,
             kind: AnnotationKind::Distance {
                 to_x: 100.0,
                 to_y: 0.0,
             },
         };
-        let mark = annotation_mark(&annotation);
+        let mark = annotation_mark(&annotation, SCREEN, None);
         assert_eq!(mark.kind, MarkKind::Distance);
         assert_eq!((mark.bx, mark.by), (100.0, 0.0));
         assert_eq!((mark.chip_x, mark.chip_y), (50.0, 0.0));
@@ -1646,13 +1918,12 @@ mod tests {
     fn a_placed_diagonal_distance_labels_both_legs() {
         let annotation = Annotation {
             at: at(0.0, 0.0),
-            mode: Mode::Distance,
             kind: AnnotationKind::Distance {
                 to_x: 100.0,
                 to_y: 50.0,
             },
         };
-        let mark = annotation_mark(&annotation);
+        let mark = annotation_mark(&annotation, SCREEN, None);
         assert!(mark.legs);
         assert_eq!((mark.dx.as_str(), mark.dy.as_str()), ("100 px", "50 px"));
     }
@@ -1669,13 +1940,13 @@ mod tests {
     fn a_placed_rectangle_draws_its_size_from_its_corner() {
         let annotation = Annotation {
             at: at(10.0, 20.0),
-            mode: Mode::RectDrag,
             kind: AnnotationKind::Rect {
                 width: 100.0,
                 height: 50.0,
+                mode: Mode::RectDrag,
             },
         };
-        let mark = annotation_mark(&annotation);
+        let mark = annotation_mark(&annotation, SCREEN, None);
         assert_eq!(mark.kind, MarkKind::Rect);
         assert_eq!((mark.x, mark.y), (10.0, 20.0));
         assert_eq!((mark.width, mark.height), (100.0, 50.0));
@@ -1688,13 +1959,12 @@ mod tests {
         let sample = Sample::from_rgb(255, 0, 0);
         let annotation = Annotation {
             at: at(5.0, 6.0),
-            mode: Mode::ColorPicker,
             kind: AnnotationKind::Color {
                 sample: sample.clone(),
                 radius: 3.0,
             },
         };
-        let mark = annotation_mark(&annotation);
+        let mark = annotation_mark(&annotation, SCREEN, None);
         assert_eq!(mark.kind, MarkKind::Color);
         assert_eq!(mark.radius, 3.0);
         assert_eq!(mark.text, sample.notations().join("\n"));
@@ -1704,13 +1974,12 @@ mod tests {
     fn a_placed_colour_swatch_is_the_opaque_sampled_colour() {
         let annotation = Annotation {
             at: at(5.0, 6.0),
-            mode: Mode::ColorPicker,
             kind: AnnotationKind::Color {
                 sample: Sample::from_rgb(230, 25, 94),
                 radius: 0.0,
             },
         };
-        let swatch = annotation_mark(&annotation).swatch;
+        let swatch = annotation_mark(&annotation, SCREEN, None).swatch;
         // The default colour is transparent: an unset swatch would vanish.
         assert_eq!(
             (swatch.red(), swatch.green(), swatch.blue(), swatch.alpha()),
@@ -1894,6 +2163,200 @@ mod tests {
     fn the_quick_help_names_the_quit_keys() {
         let quick = help_lines(Mode::Crosshair, false);
         assert!(quick.iter().any(|l| l.starts_with("Esc or Q")), "{quick:?}");
+    }
+
+    /// A session placing a guide, in `mode`.
+    fn placing_guide(mode: Mode) -> RulerState {
+        let mut state = RulerState::new(85.0, false);
+        state.set_session(true);
+        state.set_mode(mode);
+        state.start_or_turn_guide();
+        state
+    }
+
+    #[test]
+    fn while_a_guide_is_placed_a_press_acts_on_the_guide_in_every_mode() {
+        for mode in Mode::ALL {
+            let state = placing_guide(mode);
+            assert_eq!(press_target(&state), PressTarget::Guide, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn once_the_guide_is_placed_a_press_acts_on_the_mode_again() {
+        let mut state = placing_guide(Mode::RectDrag);
+        state.pointer = Some(at(10.0, 10.0));
+        state.guide.as_mut().unwrap().at = state.pointer;
+        state.place_guide(0);
+        assert_eq!(press_target(&state), PressTarget::Drag);
+    }
+
+    /// `state` with every step Esc can take after cancelling the guide, all
+    /// pending at once.
+    fn with_every_other_escape_step(mut state: RulerState) -> RulerState {
+        state.export_armed = true;
+        state.drag.active = true;
+        state.drag.has_selection = true;
+        state.distance_anchor = Some(at(1.0, 2.0));
+        state
+    }
+
+    #[test]
+    fn esc_cancels_the_guide_placement_before_any_other_step() {
+        let state = with_every_other_escape_step(placing_guide(Mode::Distance));
+        assert_eq!(escape_step(&state), EscapeStep::CancelGuide);
+    }
+
+    #[test]
+    fn with_no_guide_being_placed_esc_cancels_the_export_first() {
+        let mut state = with_every_other_escape_step(placing_guide(Mode::Distance));
+        state.cancel_guide();
+        assert_eq!(escape_step(&state), EscapeStep::CancelExport);
+    }
+
+    #[test]
+    fn a_placed_guide_draws_across_the_window_with_its_position() {
+        let vertical = Annotation {
+            at: at(412.0, 80.0),
+            kind: AnnotationKind::Guide {
+                orientation: Orientation::Vertical,
+            },
+        };
+        let mark = annotation_mark(&vertical, SCREEN, None);
+        assert_eq!(mark.kind, MarkKind::Guide);
+        assert!(mark.vertical);
+        assert_eq!(mark.x, 412.0);
+        assert_eq!(mark.text, "x = 412");
+
+        let horizontal = Annotation {
+            at: at(12.0, 230.5),
+            kind: AnnotationKind::Guide {
+                orientation: Orientation::Horizontal,
+            },
+        };
+        let mark = annotation_mark(&horizontal, SCREEN, None);
+        assert!(!mark.vertical);
+        assert_eq!(mark.y, 230.5);
+        assert_eq!(mark.text, "y = 230.5");
+    }
+
+    #[test]
+    fn with_no_export_region_a_vertical_guide_label_sits_at_the_bottom_of_the_screen() {
+        let label = guide_label(at(412.0, 80.0), Orientation::Vertical, SCREEN, None);
+        assert_eq!(label.anchor, (412.0, 1080.0));
+        assert_eq!(label.frame, SCREEN);
+    }
+
+    #[test]
+    fn with_no_export_region_a_horizontal_guide_label_sits_at_the_right_of_the_screen() {
+        let label = guide_label(at(12.0, 230.5), Orientation::Horizontal, SCREEN, None);
+        assert_eq!(label.anchor, (1920.0, 230.5));
+        assert_eq!(label.frame, SCREEN);
+    }
+
+    #[test]
+    fn a_vertical_guide_crossing_the_export_region_labels_the_bottom_of_the_region() {
+        let region = rect(300.0, 100.0, 400.0, 200.0);
+        let label = guide_label(at(412.0, 80.0), Orientation::Vertical, SCREEN, Some(region));
+        assert_eq!(label.anchor, (412.0, 300.0));
+        assert_eq!(label.frame, region);
+    }
+
+    #[test]
+    fn a_horizontal_guide_crossing_the_export_region_labels_the_right_of_the_region() {
+        let region = rect(300.0, 100.0, 400.0, 200.0);
+        let label = guide_label(
+            at(12.0, 230.5),
+            Orientation::Horizontal,
+            SCREEN,
+            Some(region),
+        );
+        assert_eq!(label.anchor, (700.0, 230.5));
+        assert_eq!(label.frame, region);
+    }
+
+    #[test]
+    fn a_guide_outside_the_export_region_keeps_its_label_at_the_screen_edge() {
+        let region = rect(300.0, 100.0, 400.0, 200.0);
+        let label = guide_label(at(900.0, 80.0), Orientation::Vertical, SCREEN, Some(region));
+        assert_eq!(label.anchor, (900.0, 1080.0));
+        assert_eq!(label.frame, SCREEN);
+    }
+
+    #[test]
+    fn an_export_region_running_off_the_window_keeps_the_label_on_the_window() {
+        // Dragged on toward a screen to the right.
+        let region = rect(1800.0, 100.0, 600.0, 200.0);
+        let label = guide_label(
+            at(12.0, 230.5),
+            Orientation::Horizontal,
+            SCREEN,
+            Some(region),
+        );
+        assert_eq!(label.anchor, (1920.0, 230.5));
+        assert_eq!(label.frame, rect(1800.0, 100.0, 120.0, 200.0));
+    }
+
+    #[test]
+    fn a_click_sized_export_region_leaves_the_label_at_the_screen_edge() {
+        // Under a pixel on a side, as a click that wobbled, yet crossing.
+        let click = rect(411.8, 100.0, 0.5, 0.5);
+        let label = guide_label(at(412.0, 80.0), Orientation::Vertical, SCREEN, Some(click));
+        assert_eq!(label.frame, SCREEN);
+    }
+
+    #[test]
+    fn a_placed_guide_mark_carries_its_label_anchor_and_frame() {
+        let guide = Annotation {
+            at: at(412.0, 80.0),
+            kind: AnnotationKind::Guide {
+                orientation: Orientation::Vertical,
+            },
+        };
+        let region = rect(300.0, 100.0, 400.0, 200.0);
+        let mark = annotation_mark(&guide, SCREEN, Some(region));
+        assert_eq!((mark.chip_x, mark.chip_y), (412.0, 300.0));
+        assert_eq!(
+            (
+                mark.frame_x,
+                mark.frame_y,
+                mark.frame_width,
+                mark.frame_height
+            ),
+            (300.0, 100.0, 400.0, 200.0)
+        );
+    }
+
+    #[test]
+    fn the_guide_button_tooltip_says_it_places_a_guide_when_none_is_placed() {
+        assert_eq!(
+            guide_tooltip(None),
+            "Guide: place a line across the screen  (G)"
+        );
+    }
+
+    #[test]
+    fn while_a_vertical_guide_is_placed_the_guide_button_tooltip_says_it_turns_it_horizontal() {
+        let state = placing_guide(Mode::Crosshair);
+        assert_eq!(guide_tooltip(state.guide), "Turn the guide horizontal  (G)");
+    }
+
+    #[test]
+    fn while_a_horizontal_guide_is_placed_the_guide_button_tooltip_says_it_turns_it_vertical() {
+        let mut state = placing_guide(Mode::Crosshair);
+        state.start_or_turn_guide();
+        assert_eq!(guide_tooltip(state.guide), "Turn the guide vertical  (G)");
+    }
+
+    #[test]
+    fn the_help_says_how_to_place_a_guide_in_both_modes() {
+        for session in [false, true] {
+            let help = help_lines(Mode::Crosshair, session);
+            assert!(
+                help.iter().any(|l| l.starts_with("G — place a guide")),
+                "{help:?}"
+            );
+        }
     }
 
     #[test]
