@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use crate::color::Sample;
 use crate::geometry::{Point, Rect};
+use crate::hit;
 
 /// How long a discard's key or button must be held to confirm it.
 const HOLD_TO_CONFIRM: Duration = Duration::from_millis(1000);
@@ -521,6 +522,57 @@ impl Annotation {
     }
 }
 
+/// One undoable change to the annotations, as the undo and redo history
+/// records it. Each carries what it takes to make it again and to take it
+/// back: an annotation goes back to its own place in the list, as that
+/// order decides the Markdown order and which of two overlapping guide
+/// labels is hidden.
+#[derive(Debug)]
+enum Edit {
+    /// `annotation` was placed, at `index`: the end of the list then.
+    Add {
+        index: usize,
+        annotation: Annotation,
+    },
+    /// `annotation` was removed from `index`.
+    Remove {
+        index: usize,
+        annotation: Annotation,
+    },
+}
+
+impl Edit {
+    /// Makes the change on `annotations`, as it was when it was recorded.
+    fn apply(&self, annotations: &mut Vec<Annotation>) {
+        match self {
+            Edit::Add { index, annotation } => insert(annotations, *index, annotation),
+            Edit::Remove { index, .. } => remove(annotations, *index),
+        }
+    }
+
+    /// Takes the change back on `annotations`, as they were right after it.
+    fn revert(&self, annotations: &mut Vec<Annotation>) {
+        match self {
+            Edit::Add { index, .. } => remove(annotations, *index),
+            Edit::Remove { index, annotation } => insert(annotations, *index, annotation),
+        }
+    }
+}
+
+/// Inserts a copy of `annotation` at `index`, or at the end when the list is
+/// shorter. The history replays edits in order, so the index is always in
+/// range; the clamp only keeps a broken history from panicking.
+fn insert(annotations: &mut Vec<Annotation>, index: usize, annotation: &Annotation) {
+    annotations.insert(index.min(annotations.len()), annotation.clone());
+}
+
+/// Removes the annotation at `index`, if there is one; see [`insert`].
+fn remove(annotations: &mut Vec<Annotation>, index: usize) {
+    if index < annotations.len() {
+        annotations.remove(index);
+    }
+}
+
 /// Formats a width/height pair the way the measurement label shows it.
 pub fn format_size(width: f32, height: f32) -> String {
     format!(
@@ -806,8 +858,14 @@ pub struct RulerState {
     pub color_radius: f32,
 
     pub session: bool,
+    /// The placed annotations, in the order they were placed. Changed only
+    /// through edits, which [`Self::undo`] and [`Self::redo`] walk, and
+    /// cleared with them when the session ends.
     pub annotations: Vec<Annotation>,
-    redo_stack: Vec<Annotation>,
+    /// The edits made, the latest last, and those undone, the latest undone
+    /// last.
+    undo_stack: Vec<Edit>,
+    redo_stack: Vec<Edit>,
 
     /// Cursor position, absent until the pointer first enters a window.
     pub pointer: Option<Point>,
@@ -836,6 +894,9 @@ pub struct RulerState {
     /// Guides only while Shift is held in a session; see
     /// [`Self::measured_to`] for what that changes in each mode.
     measure_to: MeasuredTo,
+    /// Whether Ctrl (or Cmd) is held, in or out of a session: see
+    /// [`Self::editing`] for when that turns the edit mode on.
+    edit_key_held: bool,
 
     /// Whether the image export waits for a drag or a click, armed by
     /// Ctrl+Shift+C or the IMG button.
@@ -872,6 +933,7 @@ impl RulerState {
             color_radius: 0.0,
             session: false,
             annotations: Vec::new(),
+            undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             pointer: None,
             active_monitor: 0,
@@ -883,6 +945,7 @@ impl RulerState {
             anchor_measured_to: MeasuredTo::EdgesAndGuides,
             guide: None,
             measure_to: MeasuredTo::EdgesAndGuides,
+            edit_key_held: false,
             export_armed: false,
             export_drag: DragState::default(),
             help_visible: true,
@@ -978,38 +1041,91 @@ impl RulerState {
 
     // --------------------------------------------------------- annotations
 
-    /// Records an annotation, clearing the redo stack. It also ends a hold
-    /// or prompt: it was about the annotations as they were.
+    /// Records an annotation, at the end of the list.
     pub fn add_annotation(&mut self, annotation: Annotation) {
-        self.annotations.push(annotation);
-        self.redo_stack.clear();
-        self.cancel_hold();
+        let index = self.annotations.len();
+        self.edit(Edit::Add { index, annotation });
     }
 
-    /// Undoes the last annotation. Returns false when there is nothing to
-    /// undo. An undo ends a hold or prompt, as placing does, and the image
-    /// export when it leaves nothing to export.
-    pub fn undo(&mut self) -> bool {
-        let Some(annotation) = self.annotations.pop() else {
+    /// Removes the annotation at `index`, which an undo puts back there, and
+    /// returns it. `None`, changing nothing, when there is none there.
+    pub fn remove_annotation(&mut self, index: usize) -> Option<Annotation> {
+        let annotation = self.annotations.get(index)?.clone();
+        self.edit(Edit::Remove {
+            index,
+            annotation: annotation.clone(),
+        });
+        Some(annotation)
+    }
+
+    /// A right-click at `point`: removes the annotation it hits, the most
+    /// recently placed one when several do, and says so. Ignored, returning
+    /// false, outside [`Self::can_edit`] or on no annotation.
+    pub fn remove_at(&mut self, point: Point) -> bool {
+        if !self.can_edit() {
+            return false;
+        }
+        let Some(removed) = self
+            .hit_annotation(point)
+            .and_then(|index| self.remove_annotation(index))
+        else {
             return false;
         };
-        self.redo_stack.push(annotation);
+        self.show_feedback(&format!(
+            "{} removed — Ctrl+Z to restore",
+            removed.kind.export_title()
+        ));
+        true
+    }
+
+    /// The index of the annotation `point` hits, the most recently placed
+    /// one when several do: what a right-click there removes.
+    pub fn hit_annotation(&self, point: Point) -> Option<usize> {
+        hit::topmost_hit(&self.annotations, point)
+    }
+
+    /// Makes `edit` as a new step of the history, which clears what was
+    /// undone: redoing it would replay edits made to another list.
+    fn edit(&mut self, edit: Edit) {
+        edit.apply(&mut self.annotations);
+        self.undo_stack.push(edit);
+        self.redo_stack.clear();
+        self.edited();
+    }
+
+    /// Undoes the last edit: takes a placed annotation away, or puts a
+    /// removed one back at its place. Returns false when there is nothing
+    /// to undo.
+    pub fn undo(&mut self) -> bool {
+        let Some(edit) = self.undo_stack.pop() else {
+            return false;
+        };
+        edit.revert(&mut self.annotations);
+        self.redo_stack.push(edit);
+        self.edited();
+        true
+    }
+
+    /// Redoes the last undone edit. Returns false when there is nothing to
+    /// redo.
+    pub fn redo(&mut self) -> bool {
+        let Some(edit) = self.redo_stack.pop() else {
+            return false;
+        };
+        edit.apply(&mut self.annotations);
+        self.undo_stack.push(edit);
+        self.edited();
+        true
+    }
+
+    /// What follows any change to the annotations, made, undone or redone:
+    /// it ends a hold or prompt, which was about the annotations as they
+    /// were, and the image export when it leaves nothing to export.
+    fn edited(&mut self) {
         self.cancel_hold();
         if self.annotations.is_empty() {
             self.cancel_export();
         }
-        true
-    }
-
-    /// Redoes the last undone annotation. Returns false when there is
-    /// nothing to redo. A redo ends a hold or prompt, as placing does.
-    pub fn redo(&mut self) -> bool {
-        let Some(annotation) = self.redo_stack.pop() else {
-            return false;
-        };
-        self.annotations.push(annotation);
-        self.cancel_hold();
-        true
     }
 
     /// Renders every annotation as a Markdown list. When the annotations
@@ -1103,6 +1219,7 @@ impl RulerState {
         self.session = enabled;
         if !enabled {
             self.annotations.clear();
+            self.undo_stack.clear();
             self.redo_stack.clear();
             self.cancel_export();
             // Half-placed work too, or it could be committed as a stale
@@ -1472,10 +1589,47 @@ impl RulerState {
     }
 
     /// The window lost the focus, and with it the releases of the keys held
-    /// down: ends a hold, and guides only.
+    /// down: ends a hold, guides only and the edit mode.
     pub fn focus_lost(&mut self) {
         self.release_destructive();
         self.release_guides_only();
+        self.release_edit_key();
+    }
+
+    // ------------------------------------------------------------ edit mode
+
+    /// Ctrl or Cmd went down. Tracked in quick mode too, unlike Shift: the
+    /// key is still down when a session starts, and [`Self::editing`]
+    /// decides what it does. Returns whether that changed anything.
+    pub fn press_edit_key(&mut self) -> bool {
+        let changed = !self.edit_key_held;
+        self.edit_key_held = true;
+        changed
+    }
+
+    /// Ctrl or Cmd went up. Returns whether that changed anything.
+    pub fn release_edit_key(&mut self) -> bool {
+        let changed = self.edit_key_held;
+        self.edit_key_held = false;
+        changed
+    }
+
+    /// Whether the placed annotations can be edited now: in a session, with
+    /// no guide being placed, no image export armed and no distance half
+    /// placed, as each of these takes the next click over. A half-placed
+    /// distance would also hide in the edit mode, and the first undo after a
+    /// removal would drop it instead of restoring the annotation.
+    pub fn can_edit(&self) -> bool {
+        self.session && self.guide.is_none() && !self.export_armed && self.distance_anchor.is_none()
+    }
+
+    /// Whether the edit mode is on: Ctrl or Cmd held while
+    /// [`Self::can_edit`]. It hides the live measurement and highlights the
+    /// annotation a right-click would remove. The shell also keeps it off
+    /// while a left press is in progress, which this state does not see in
+    /// every mode.
+    pub fn editing(&self) -> bool {
+        self.edit_key_held && self.can_edit()
     }
 
     // ------------------------------------------------------------ controls
@@ -3347,5 +3501,271 @@ mod tests {
         drag.active = false;
         drag.follow(Some(point(30.0, 40.0)));
         assert_eq!(drag.end, (1.0, 2.0));
+    }
+
+    // ---- removing annotations and the edit history ----------------------
+
+    /// A session with three rectangles, at x = 0, 100 and 200, in that order.
+    fn session_with_three() -> RulerState {
+        let mut s = state();
+        s.set_session(true);
+        for x in [0.0, 100.0, 200.0] {
+            s.add_annotation(Annotation::test_rect(x, 0.0, 50.0, 50.0));
+        }
+        s
+    }
+
+    /// The x of each annotation, in list order.
+    fn xs(s: &RulerState) -> Vec<f32> {
+        s.annotations.iter().map(|a| a.at.x).collect()
+    }
+
+    #[test]
+    fn removing_an_annotation_takes_it_out_of_the_list() {
+        let mut s = session_with_three();
+        let removed = s.remove_annotation(1).expect("an annotation at 1");
+        assert_eq!(removed.at.x, 100.0);
+        assert_eq!(xs(&s), vec![0.0, 200.0]);
+    }
+
+    #[test]
+    fn removing_past_the_end_changes_nothing() {
+        let mut s = session_with_three();
+        assert_eq!(s.remove_annotation(3), None);
+        assert_eq!(xs(&s), vec![0.0, 100.0, 200.0]);
+        assert!(s.undo(), "the last placement is still the one undone");
+        assert_eq!(xs(&s), vec![0.0, 100.0]);
+    }
+
+    #[test]
+    fn undoing_a_removal_puts_the_annotation_back_at_its_place() {
+        let mut s = session_with_three();
+        s.remove_annotation(1);
+        assert!(s.undo());
+        assert_eq!(xs(&s), vec![0.0, 100.0, 200.0]);
+    }
+
+    #[test]
+    fn redoing_a_removal_removes_the_annotation_again() {
+        let mut s = session_with_three();
+        s.remove_annotation(1);
+        s.undo();
+        assert!(s.redo());
+        assert_eq!(xs(&s), vec![0.0, 200.0]);
+    }
+
+    #[test]
+    fn placing_an_annotation_after_an_undone_removal_discards_the_redo() {
+        let mut s = session_with_three();
+        s.remove_annotation(1);
+        s.undo();
+        s.add_annotation(Annotation::test_rect(300.0, 0.0, 50.0, 50.0));
+        assert!(!s.redo());
+        assert_eq!(xs(&s), vec![0.0, 100.0, 200.0, 300.0]);
+    }
+
+    #[test]
+    fn a_removal_discards_the_redo() {
+        let mut s = session_with_three();
+        s.undo();
+        s.remove_annotation(0);
+        assert!(!s.redo(), "the undone placement is gone for good");
+        assert_eq!(xs(&s), vec![100.0]);
+    }
+
+    #[test]
+    fn undo_takes_back_placements_and_removals_in_reverse_order() {
+        let mut s = session_with_three();
+        s.remove_annotation(0);
+        s.add_annotation(Annotation::test_rect(300.0, 0.0, 50.0, 50.0));
+        s.remove_annotation(1);
+        assert_eq!(xs(&s), vec![100.0, 300.0]);
+
+        assert!(s.undo());
+        assert_eq!(xs(&s), vec![100.0, 200.0, 300.0]);
+        assert!(s.undo());
+        assert_eq!(xs(&s), vec![100.0, 200.0]);
+        assert!(s.undo());
+        assert_eq!(xs(&s), vec![0.0, 100.0, 200.0]);
+        assert!(s.undo());
+        assert_eq!(xs(&s), vec![0.0, 100.0]);
+
+        // And redo walks them forward again.
+        for _ in 0..4 {
+            assert!(s.redo());
+        }
+        assert_eq!(xs(&s), vec![100.0, 300.0]);
+        assert!(!s.redo());
+    }
+
+    #[test]
+    fn removing_an_annotation_ends_a_hold() {
+        let mut s = session_with_work();
+        s.request_destructive(Destructive::ToggleSession);
+        s.remove_annotation(0);
+        assert_eq!(s.destructive_prompt(), None);
+        assert!(s.session);
+    }
+
+    #[test]
+    fn removing_the_last_annotation_disarms_the_export() {
+        let mut s = session_with_work();
+        s.toggle_export();
+        assert!(s.export_armed);
+        s.remove_annotation(0);
+        assert!(!s.export_armed);
+    }
+
+    #[test]
+    fn redoing_the_removal_of_the_last_annotation_disarms_the_export() {
+        let mut s = session_with_work();
+        s.remove_annotation(0);
+        s.undo();
+        s.toggle_export();
+        assert!(s.export_armed);
+        assert!(s.redo());
+        assert!(!s.export_armed);
+    }
+
+    #[test]
+    fn leaving_the_session_forgets_the_edit_history() {
+        let mut s = session_with_three();
+        s.remove_annotation(1);
+        s.set_session(false);
+        s.set_session(true);
+        assert!(!s.undo());
+        assert!(s.annotations.is_empty());
+    }
+
+    #[test]
+    fn a_right_click_on_an_annotation_removes_it_and_says_so() {
+        let mut s = session_with_three();
+        // On the left side of the rectangle at x = 100.
+        assert!(s.remove_at(point(101.0, 25.0)));
+        assert_eq!(xs(&s), vec![0.0, 200.0]);
+        assert_eq!(
+            s.feedback_message().as_deref(),
+            Some("Rectangle removed — Ctrl+Z to restore")
+        );
+    }
+
+    #[test]
+    fn a_right_click_names_a_removed_guide_by_its_orientation() {
+        let mut s = state();
+        s.set_session(true);
+        s.add_annotation(guide_at(0, 400.0, 80.0, Orientation::Horizontal));
+        assert!(s.remove_at(point(10.0, 82.0)));
+        assert_eq!(
+            s.feedback_message().as_deref(),
+            Some("Horizontal guide removed — Ctrl+Z to restore")
+        );
+    }
+
+    #[test]
+    fn a_right_click_on_nothing_removes_nothing() {
+        let mut s = session_with_three();
+        // Inside the rectangle at x = 100, away from its outline.
+        assert!(!s.remove_at(point(125.0, 25.0)));
+        assert_eq!(xs(&s), vec![0.0, 100.0, 200.0]);
+        assert_eq!(s.feedback_message(), None);
+    }
+
+    #[test]
+    fn a_right_click_is_ignored_in_quick_mode() {
+        let mut s = state();
+        s.add_annotation(Annotation::test_rect(0.0, 0.0, 50.0, 50.0));
+        assert!(!s.remove_at(point(0.0, 25.0)));
+        assert_eq!(s.annotations.len(), 1);
+    }
+
+    #[test]
+    fn a_right_click_is_ignored_while_a_guide_is_placed() {
+        let mut s = session_with_three();
+        s.start_or_turn_guide();
+        assert!(!s.remove_at(point(101.0, 25.0)));
+        assert_eq!(s.annotations.len(), 3);
+    }
+
+    #[test]
+    fn a_right_click_is_ignored_while_the_export_is_armed() {
+        let mut s = session_with_three();
+        s.toggle_export();
+        assert!(!s.remove_at(point(101.0, 25.0)));
+        assert_eq!(s.annotations.len(), 3);
+        assert!(s.export_armed);
+    }
+
+    #[test]
+    fn a_right_click_is_ignored_while_a_distance_is_half_placed() {
+        let mut s = session_with_three();
+        s.set_mode(Mode::Distance);
+        s.set_distance_anchor(Some(point(400.0, 400.0)));
+        assert!(!s.remove_at(point(101.0, 25.0)));
+        assert_eq!(s.annotations.len(), 3);
+    }
+
+    #[test]
+    fn the_edit_mode_is_off_while_a_distance_is_half_placed() {
+        let mut s = session_with_work();
+        s.set_mode(Mode::Distance);
+        s.press_edit_key();
+        s.set_distance_anchor(Some(point(400.0, 400.0)));
+        assert!(!s.editing());
+        s.set_distance_anchor(None);
+        assert!(s.editing());
+    }
+
+    #[test]
+    fn holding_ctrl_in_a_session_turns_the_edit_mode_on() {
+        let mut s = session_with_work();
+        assert!(!s.editing());
+        assert!(s.press_edit_key());
+        assert!(s.editing());
+        assert!(!s.press_edit_key(), "a repeat changes nothing");
+    }
+
+    #[test]
+    fn releasing_ctrl_ends_the_edit_mode() {
+        let mut s = session_with_work();
+        s.press_edit_key();
+        assert!(s.release_edit_key());
+        assert!(!s.editing());
+    }
+
+    #[test]
+    fn losing_the_focus_ends_the_edit_mode() {
+        let mut s = session_with_work();
+        s.press_edit_key();
+        s.focus_lost();
+        assert!(!s.editing());
+    }
+
+    #[test]
+    fn ctrl_held_in_quick_mode_edits_once_the_session_starts() {
+        let mut s = state();
+        s.press_edit_key();
+        assert!(!s.editing(), "quick mode has nothing to edit");
+        s.set_session(true);
+        assert!(s.editing());
+    }
+
+    #[test]
+    fn the_edit_mode_is_off_while_a_guide_is_placed() {
+        let mut s = session_with_work();
+        s.press_edit_key();
+        s.start_or_turn_guide();
+        assert!(!s.editing());
+        s.cancel_guide();
+        assert!(s.editing());
+    }
+
+    #[test]
+    fn the_edit_mode_is_off_while_the_export_is_armed() {
+        let mut s = session_with_work();
+        s.press_edit_key();
+        s.toggle_export();
+        assert!(!s.editing());
+        s.toggle_export();
+        assert!(s.editing());
     }
 }

@@ -49,14 +49,16 @@ tested headlessly.
 - `measure.rs`: rays, snapping, shrink-to-content and bounds, all over one edge map in image px.
 - `color.rs`: averaged colour samples and their notations, for the eyedropper.
 - `geometry.rs`: the coordinate types and the monitor geometry (see below).
+- `hit.rs`: which placed annotation lies under a point, for the right-click removal and the edit
+  mode's highlight.
 - `clipboard.rs`: copies text and images. On Linux it prefers `wl-copy`, `xclip` or `xsel`,
   because there the clipboard empties when the copying app quits, unless a clipboard manager
   keeps it.
-- `state.rs`: the interaction state machine: modes, drags, annotations, undo and redo, the
-  hold-to-confirm discard. It holds no windowing or drawing types, so this logic is tested
-  without a display; side effects leave through `RulerState::take_commands`. "Mode" means two
-  things there: the measurement modes of the `modes!` table, and quick versus session mode
-  (`RulerState::session`).
+- `state.rs`: the interaction state machine: modes, drags, annotations, the edit history that
+  undo and redo walk, the hold-to-confirm discard. It holds no windowing or drawing types, so
+  this logic is tested without a display; side effects leave through
+  `RulerState::take_commands`. "Mode" means two things there: the measurement modes of the
+  `modes!` table, and quick versus session mode (`RulerState::session`).
 
 ## `ruler-app`
 
@@ -85,7 +87,8 @@ The Slint application, built as the `screen-ruler` binary.
 - `ui/theme.slint`: shared colours, sizes and fonts. Take them from here, do not hardcode them.
 - `build.rs`: embeds the icon in the Windows executable.
 - `assets/`: the icon as SVG (window icon and Linux desktop entry), as ICO (Windows), and
-  `make-ico.py`, which draws the ICO.
+  `make-ico.py`, which draws the ICO; and the PNG masks a guide's dashes are tiled from, with
+  `make-guide-masks.py`, which draws them.
 
 ## Coordinates and scales
 

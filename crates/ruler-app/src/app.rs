@@ -62,6 +62,9 @@ pub struct App {
     hovered: Option<usize>,
     /// Where the left button went down, for telling clicks from drags.
     press: Option<(usize, f32, f32)>,
+    /// Where the right button went down, for telling a right-click, which
+    /// removes an annotation, from a right drag.
+    right_press: Option<RightPress>,
     /// The selection as it was before the current press, restored if the
     /// press turns out to be a confirming click.
     previous_drag: Option<DragState>,
@@ -115,6 +118,7 @@ impl App {
             windows,
             hovered: None,
             press: None,
+            right_press: None,
             previous_drag: None,
             export_layout: Vec::new(),
             image_region: None,
@@ -254,8 +258,13 @@ impl App {
     fn pointer_pressed(&mut self, monitor: usize, x: f32, y: f32) {
         // Starting a measurement is a sign the help has been read.
         self.dismiss_help();
+        let target = press_target(&self.state, self.editing());
+        // Not even recorded, so that its release does nothing either.
+        if target == PressTarget::Nothing {
+            return;
+        }
         self.press = Some((monitor, x, y));
-        match press_target(&self.state) {
+        match target {
             PressTarget::Export => {
                 // The region is the screens' own pixels, so nothing snaps.
                 self.state.export_drag = DragState::pressed(monitor, (x, y), (x, y));
@@ -274,8 +283,8 @@ impl App {
                 self.state.start_drag(monitor, start, (x, y));
                 self.render();
             }
-            // Both act on the release.
-            PressTarget::Guide | PressTarget::Click => {}
+            // A guide and a click act on the release; nothing returned above.
+            PressTarget::Guide | PressTarget::Click | PressTarget::Nothing => {}
         }
     }
 
@@ -286,17 +295,67 @@ impl App {
         // Acting on release, not press: a click is only a click once the
         // button comes back up without the pointer having travelled.
         let click = pressed_on == monitor && input::is_click((px, py), (x, y));
-        match press_target(&self.state) {
+        // The press was recorded, so it was not made in the edit mode: it
+        // finishes what it started, even if Ctrl went down since.
+        match press_target(&self.state, false) {
             PressTarget::Export => self.finish_export(click),
             PressTarget::Drag => self.finish_drag(click),
             PressTarget::Guide if click => self.state.place_guide(monitor),
             PressTarget::Click if click => self.click(monitor, x, y),
-            PressTarget::Guide | PressTarget::Click => {}
+            PressTarget::Guide | PressTarget::Click | PressTarget::Nothing => {}
         }
         // A guide placed under the pointer snaps it at once.
         self.refresh_derived();
         self.process_commands();
         self.render();
+    }
+
+    /// The right button went down: the start of a right-click, or not; see
+    /// [`right_click`].
+    fn right_pressed(&mut self, monitor: usize, x: f32, y: f32) {
+        self.right_press = Some(RightPress {
+            monitor,
+            x,
+            y,
+            during_left_press: self.press.is_some(),
+        });
+    }
+
+    /// The right button came up: a right-click ([`right_click`]) removes
+    /// the annotation under it, with or without Ctrl, when the annotations
+    /// can be edited ([`RulerState::remove_at`]). Elsewhere it does nothing.
+    fn right_released(&mut self, monitor: usize, x: f32, y: f32) {
+        let Some(press) = self.right_press.take() else {
+            return;
+        };
+        let Some(at) = right_click(press, (monitor, x, y), self.press.is_some()) else {
+            return;
+        };
+        if self.state.remove_at(at) {
+            // A removed guide no longer stops rays or catches snapping.
+            self.refresh_derived();
+            self.process_commands();
+            self.render();
+        }
+    }
+
+    /// Whether the edit mode is on; see [`edit_mode`].
+    fn editing(&self) -> bool {
+        edit_mode(
+            &self.state,
+            self.press.is_some(),
+            self.image_region.is_some(),
+        )
+    }
+
+    /// The annotation the edit mode highlights: the one under the pointer,
+    /// which a right-click there would remove.
+    fn highlighted(&self) -> Option<usize> {
+        let pointer = self.state.pointer?;
+        if !self.editing() || self.hovered != Some(pointer.monitor) {
+            return None;
+        }
+        self.state.hit_annotation(pointer)
     }
 
     fn finish_drag(&mut self, click: bool) {
@@ -570,11 +629,16 @@ impl App {
         if is_shift(text) && self.state.release_guides_only() {
             self.refresh_derived();
         }
+        // Ctrl let go ends the edit mode: the live measurement, derived all
+        // along, shows again with the render below.
+        if is_edit_key(text) {
+            self.state.release_edit_key();
+        }
         self.render();
     }
 
     /// The window lost the focus, and with it the releases of the keys held
-    /// down, which go elsewhere: ends a hold, and guides only.
+    /// down, which go elsewhere: ends a hold, guides only and the edit mode.
     fn focus_lost(&mut self) {
         self.state.focus_lost();
         self.refresh_derived();
@@ -633,10 +697,17 @@ impl App {
         self.refresh_derived();
     }
 
-    /// Undoes the last annotation, which disarms the image export when it
-    /// leaves none. Returns false when there is nothing to undo.
+    /// Undoes the last edit, which disarms the image export when it leaves
+    /// no annotation. Returns false when there is nothing to undo.
     fn undo(&mut self) -> bool {
         self.cancel_drag_if_session_export_or_guide_ends(RulerState::undo)
+    }
+
+    /// Redoes the last undone edit, which disarms the image export when it
+    /// removes the last annotation. Returns false when there is nothing to
+    /// redo.
+    fn redo(&mut self) -> bool {
+        self.cancel_drag_if_session_export_or_guide_ends(RulerState::redo)
     }
 
     fn mode_clicked(&mut self, index: usize) {
@@ -701,6 +772,14 @@ impl App {
             }
             return self.state.session;
         }
+        if is_edit_key(text) {
+            // The edit mode shows while held, in a session. Its repeats
+            // change nothing.
+            if self.state.press_edit_key() {
+                self.render();
+            }
+            return self.state.session;
+        }
         let digit = text.parse::<usize>().ok().filter(|_| text.len() == 1);
         let quits = !ctrl && text.eq_ignore_ascii_case("q");
         // With Ctrl held, C can arrive as its control character U+0003.
@@ -752,7 +831,7 @@ impl App {
             // distance goes first, as with Esc. With Ctrl held, Z can arrive
             // as its control character U+001A.
             if ctrl && shift {
-                if !self.state.redo() {
+                if !self.redo() {
                     self.state.show_feedback("Nothing to redo");
                 }
             } else if self.state.distance_anchor.is_some() {
@@ -760,7 +839,8 @@ impl App {
             } else if !self.undo() {
                 self.state.show_feedback("Nothing to undo");
             }
-            // An undone or redone guide moves what snaps.
+            // An undone or redone guide, placed or removed, moves what
+            // snaps.
             self.refresh_derived();
             true
         } else if is(Key::Return) {
@@ -1001,46 +1081,56 @@ impl App {
         let hovered = self.hovered == Some(monitor);
         let pointer = self.state.pointer.filter(|p| p.monitor == monitor);
 
-        // While armed, the export replaces the measurement: only its region
-        // shows, on every screen it covers, without a size, since the image
-        // is what gets copied.
-        if self.state.export_armed {
-            live.rect = self
-                .state
-                .export_drag
-                .rect()
-                .and_then(|r| export::region_on(r, &self.export_layout, monitor));
-            if monitor == self.state.active_monitor {
-                live.hint = Some(
-                    "Drag a region or click a screen to copy it as an image, then quit · Esc to cancel",
-                );
+        match live_layer(&self.state, self.editing()) {
+            // While armed, the export replaces the measurement: only its
+            // region shows, on every screen it covers, without a size, since
+            // the image is what gets copied.
+            LiveLayer::Export => {
+                live.rect = self
+                    .state
+                    .export_drag
+                    .rect()
+                    .and_then(|r| export::region_on(r, &self.export_layout, monitor));
+                if monitor == self.state.active_monitor {
+                    live.hint = Some(
+                        "Drag a region or click a screen to copy it as an image, then quit · Esc to cancel",
+                    );
+                }
+                return live;
             }
-            return live;
-        }
-
-        // While a guide is placed, its preview replaces the measurement: the
-        // next click is the guide's.
-        if let Some(guide) = self.state.guide {
-            if let Some(at) = guide.at.filter(|at| hovered && at.monitor == monitor) {
-                let position = guide.orientation.position(at);
-                live.guide = Some(GuidePreview {
-                    orientation: guide.orientation,
-                    position,
-                    snapped: guide.snapped,
-                });
-                live.chip = Some((format_guide(guide.orientation, position), at.x, at.y));
+            // While a guide is placed, its preview replaces the measurement:
+            // the next click is the guide's.
+            LiveLayer::Guide(guide) => {
+                if let Some(at) = guide.at.filter(|at| hovered && at.monitor == monitor) {
+                    let position = guide.orientation.position(at);
+                    live.guide = Some(GuidePreview {
+                        orientation: guide.orientation,
+                        position,
+                        snapped: guide.snapped,
+                    });
+                    live.chip = Some((format_guide(guide.orientation, position), at.x, at.y));
+                }
+                if monitor == self.state.active_monitor {
+                    live.hint = Some(match guide.orientation {
+                        Orientation::Vertical => {
+                            "Click to place the guide · G to turn it horizontal · Esc to cancel"
+                        }
+                        Orientation::Horizontal => {
+                            "Click to place the guide · G to turn it vertical · Esc to cancel"
+                        }
+                    });
+                }
+                return live;
             }
-            if monitor == self.state.active_monitor {
-                live.hint = Some(match guide.orientation {
-                    Orientation::Vertical => {
-                        "Click to place the guide · G to turn it horizontal · Esc to cancel"
-                    }
-                    Orientation::Horizontal => {
-                        "Click to place the guide · G to turn it vertical · Esc to cancel"
-                    }
-                });
+            // In the edit mode the measurement hides, so that it covers
+            // neither the annotations nor the one highlighted.
+            LiveLayer::Edit => {
+                if monitor == self.state.active_monitor {
+                    live.hint = Some(EDIT_HINT);
+                }
+                return live;
             }
-            return live;
+            LiveLayer::Measurement => {}
         }
 
         // Measuring to guides only needs no edges, so it never waits for them.
@@ -1152,6 +1242,7 @@ impl App {
         }
         let pairs = self.state.guide_pairs();
         let guides = self.state.guides();
+        let highlighted = self.highlighted();
         let prompt = self.state.destructive_prompt().unwrap_or_default();
         let progress = self.state.hold_progress(Instant::now());
         let feedback = self.state.feedback_message().unwrap_or_default();
@@ -1251,7 +1342,14 @@ impl App {
             if let Some(screen) = self.window_rect(monitor) {
                 let region = self.export_region_on(monitor);
                 let font = ChipFont::of(window);
-                let placed = placed_marks(&self.state.annotations, monitor, screen, region, font);
+                let placed = placed_marks(
+                    &self.state.annotations,
+                    monitor,
+                    screen,
+                    region,
+                    font,
+                    highlighted,
+                );
                 // Drawn with the annotations, so the image export has them.
                 let part = export_part(screen, region);
                 let shown: Vec<GuidePair> = pairs
@@ -1451,12 +1549,18 @@ enum PressTarget {
     Drag,
     /// A click mode's measurement.
     Click,
+    /// Nothing: a press in the edit mode, kept for moving an annotation.
+    Nothing,
 }
 
-/// What a press acts on now. The export and the guide come before the mode:
-/// each takes the next click over from it until it is done or cancelled.
-fn press_target(state: &RulerState) -> PressTarget {
-    if state.export_armed {
+/// What a press acts on now, given whether the edit mode ([`edit_mode`]) is
+/// on. In the edit mode it places nothing. Otherwise the export and the
+/// guide come before the mode: each takes the next click over from it until
+/// it is done or cancelled.
+fn press_target(state: &RulerState, editing: bool) -> PressTarget {
+    if editing {
+        PressTarget::Nothing
+    } else if state.export_armed {
         PressTarget::Export
     } else if state.guide.is_some() {
         PressTarget::Guide
@@ -1464,6 +1568,67 @@ fn press_target(state: &RulerState) -> PressTarget {
         PressTarget::Drag
     } else {
         PressTarget::Click
+    }
+}
+
+/// Where the right button went down, and whether a left press was in
+/// progress then.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct RightPress {
+    monitor: usize,
+    x: f32,
+    y: f32,
+    during_left_press: bool,
+}
+
+/// The point a right button `press` released at `release` (monitor, x, y)
+/// clicks, when it is a right-click: released on the monitor it was pressed
+/// on without travel, as a left click is, and with no left press in progress
+/// at the press or at the release. `None` otherwise.
+fn right_click(
+    press: RightPress,
+    release: (usize, f32, f32),
+    left_pressing: bool,
+) -> Option<Point> {
+    let (monitor, x, y) = release;
+    let click = press.monitor == monitor && input::is_click((press.x, press.y), (x, y));
+    (click && !press.during_left_press && !left_pressing).then_some(Point { monitor, x, y })
+}
+
+/// Whether the edit mode is on: the state's edit mode ([`RulerState::editing`]),
+/// unless a left press is in progress (`pressing`), which finishes first, or
+/// the export's image is being made (`making_image`), whose snapshot must not
+/// hold the highlight.
+fn edit_mode(state: &RulerState, pressing: bool, making_image: bool) -> bool {
+    state.editing() && !pressing && !making_image
+}
+
+/// What a window shows over the placed annotations, besides the session's
+/// messages.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum LiveLayer {
+    /// The armed image export's region and hint.
+    Export,
+    /// The preview of the guide being placed, and its hint.
+    Guide(GuidePlacement),
+    /// The edit mode's hint alone: see [`edit_mode`].
+    Edit,
+    /// The current mode's live measurement.
+    Measurement,
+}
+
+/// What a window shows now, given whether the edit mode is on. The export
+/// and the guide come first, as each takes the next click over; the edit
+/// mode is never on with them.
+fn live_layer(state: &RulerState, editing: bool) -> LiveLayer {
+    if state.export_armed {
+        LiveLayer::Export
+    } else if let Some(guide) = state.guide {
+        LiveLayer::Guide(guide)
+    } else if editing {
+        LiveLayer::Edit
+    } else {
+        LiveLayer::Measurement
     }
 }
 
@@ -1524,6 +1689,8 @@ fn wire(window: &Overlay, monitor: usize) {
     window.on_pointer_pressed(move |x, y| with_app(|app| app.pointer_pressed(monitor, x, y)));
     window.on_pointer_released(move |x, y| with_app(|app| app.pointer_released(monitor, x, y)));
     window.on_pointer_left(move || with_app(|app| app.pointer_left(monitor)));
+    window.on_right_pressed(move |x, y| with_app(|app| app.right_pressed(monitor, x, y)));
+    window.on_right_released(move |x, y| with_app(|app| app.right_released(monitor, x, y)));
     window.on_wheel(|delta| with_app(|app| app.wheel(delta)));
     window.on_mode_clicked(|index| with_app(|app| app.mode_clicked(index as usize)));
     window.on_dial_changed(|index, value| with_app(|app| app.dial_changed(index as usize, value)));
@@ -1547,6 +1714,16 @@ fn wire(window: &Overlay, monitor: usize) {
         with_app(App::close_requested);
         slint::CloseRequestResponse::KeepWindowShown
     });
+}
+
+/// Whether `text`, a key as Slint reports it, is a key that turns the edit
+/// mode on: either Ctrl or either Meta key. On macOS, Slint reports Cmd as
+/// Ctrl and Ctrl as Meta; the shortcuts take both through `control || meta`
+/// (`overlay.slint`), and so does this.
+fn is_edit_key(text: &str) -> bool {
+    [Key::Control, Key::ControlR, Key::Meta, Key::MetaR]
+        .into_iter()
+        .any(|key| text == SharedString::from(key).as_str())
 }
 
 /// Whether `text`, a key as Slint reports it, is either Shift key.
@@ -1666,6 +1843,10 @@ fn help_lines(mode: Mode, session: bool) -> Vec<SharedString> {
     lines.push(guide.into());
     if session {
         lines.push("Hold Shift — measure to guides only, ignoring detected edges".into());
+        lines.push(
+            "Right-click — remove an annotation  ·  hold Ctrl to see which, Ctrl+Z puts it back"
+                .into(),
+        );
     }
     lines.extend([
         undo_or_session.into(),
@@ -1685,19 +1866,24 @@ fn help_lines(mode: Mode, session: bool) -> Vec<SharedString> {
 ///
 /// `screen`, `region` and `font` are as for [`annotation_mark`], so the
 /// rule holds in an image export too, where labels move into the region.
+/// `highlighted` is the index in `annotations` of the one the edit mode
+/// highlights, if any.
 fn placed_marks(
     annotations: &[Annotation],
     monitor: usize,
     screen: Rect,
     region: Option<Rect>,
     font: ChipFont,
+    highlighted: Option<usize>,
 ) -> Vec<AnnotationMark> {
     let mut shown_labels: Vec<Rect> = Vec::new();
     annotations
         .iter()
-        .filter(|a| a.at.monitor == monitor)
-        .map(|annotation| {
+        .enumerate()
+        .filter(|(_, a)| a.at.monitor == monitor)
+        .map(|(index, annotation)| {
             let mut mark = annotation_mark(annotation, screen, region, font);
+            mark.highlighted = highlighted == Some(index);
             if mark.kind == MarkKind::Guide && !mark.text.is_empty() {
                 // The label as `GuideLine` draws it.
                 let label = Rect {
@@ -2222,6 +2408,9 @@ impl Default for Live {
 /// The bottom hint while Shift is held in a mode it changes.
 const GUIDES_ONLY_HINT: &str = "Shift held: measuring to guides only, detected edges ignored";
 
+/// The bottom hint in the edit mode, while Ctrl is held.
+const EDIT_HINT: &str = "Ctrl held: right-click removes the highlighted annotation";
+
 /// The chip's usual place: just below and right of its anchor.
 const CHIP_OFFSET: (f32, f32) = (14.0, 4.0);
 
@@ -2625,7 +2814,7 @@ mod tests {
     fn while_a_guide_is_placed_a_press_acts_on_the_guide_in_every_mode() {
         for mode in Mode::ALL {
             let state = placing_guide(mode);
-            assert_eq!(press_target(&state), PressTarget::Guide, "{mode:?}");
+            assert_eq!(press_target(&state, false), PressTarget::Guide, "{mode:?}");
         }
     }
 
@@ -2635,7 +2824,7 @@ mod tests {
         state.pointer = Some(at(10.0, 10.0));
         state.guide.as_mut().unwrap().at = state.pointer;
         state.place_guide(0);
-        assert_eq!(press_target(&state), PressTarget::Drag);
+        assert_eq!(press_target(&state, false), PressTarget::Drag);
     }
 
     /// `state` with every step Esc can take after cancelling the guide, all
@@ -2838,6 +3027,136 @@ mod tests {
     fn the_quick_help_does_not_offer_guides_only() {
         let quick = help_lines(Mode::Crosshair, false);
         assert!(!quick.iter().any(|l| l.contains("Hold Shift")), "{quick:?}");
+    }
+
+    // ---- the edit mode --------------------------------------------------
+
+    #[test]
+    fn either_ctrl_or_meta_key_is_the_edit_key() {
+        for key in [Key::Control, Key::ControlR, Key::Meta, Key::MetaR] {
+            assert!(is_edit_key(&SharedString::from(key)), "{key:?}");
+        }
+    }
+
+    #[test]
+    fn a_letter_typed_with_ctrl_is_not_the_edit_key() {
+        assert!(!is_edit_key("z"));
+        assert!(!is_edit_key("\u{1a}"), "Ctrl+Z as its control character");
+        assert!(!is_edit_key(&SharedString::from(Key::Shift)));
+    }
+
+    /// A session with a guide placed, in `mode`, with Ctrl held.
+    fn editing_in(mode: Mode) -> RulerState {
+        let mut state = RulerState::new(85.0, false);
+        state.set_session(true);
+        state.set_mode(mode);
+        state.add_annotation(placed_guide(0, Orientation::Vertical, 400.0));
+        state.press_edit_key();
+        state
+    }
+
+    #[test]
+    fn in_the_edit_mode_the_live_measurement_hides_in_every_mode() {
+        for mode in Mode::ALL {
+            let state = editing_in(mode);
+            let editing = edit_mode(&state, false, false);
+            assert_eq!(live_layer(&state, editing), LiveLayer::Edit, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn releasing_ctrl_brings_the_live_measurement_back() {
+        let mut state = editing_in(Mode::Crosshair);
+        state.release_edit_key();
+        let editing = edit_mode(&state, false, false);
+        assert_eq!(live_layer(&state, editing), LiveLayer::Measurement);
+    }
+
+    #[test]
+    fn a_left_press_in_progress_keeps_the_edit_mode_off() {
+        let state = editing_in(Mode::RectDrag);
+        assert!(edit_mode(&state, false, false));
+        assert!(!edit_mode(&state, true, false));
+    }
+
+    #[test]
+    fn a_left_press_in_the_edit_mode_targets_nothing() {
+        for mode in Mode::ALL {
+            let state = editing_in(mode);
+            let editing = edit_mode(&state, false, false);
+            assert_eq!(
+                press_target(&state, editing),
+                PressTarget::Nothing,
+                "{mode:?}"
+            );
+        }
+    }
+
+    /// A right press at (100, 100) on monitor 0, with no left press then.
+    const RIGHT_PRESS: RightPress = RightPress {
+        monitor: 0,
+        x: 100.0,
+        y: 100.0,
+        during_left_press: false,
+    };
+
+    #[test]
+    fn a_right_press_and_release_without_travel_is_a_right_click() {
+        assert_eq!(
+            right_click(RIGHT_PRESS, (0, 102.0, 101.0), false),
+            Some(at(102.0, 101.0))
+        );
+    }
+
+    #[test]
+    fn a_right_drag_is_not_a_right_click() {
+        assert_eq!(right_click(RIGHT_PRESS, (0, 100.0, 110.0), false), None);
+    }
+
+    #[test]
+    fn a_right_release_on_another_monitor_is_not_a_right_click() {
+        assert_eq!(right_click(RIGHT_PRESS, (1, 100.0, 100.0), false), None);
+    }
+
+    #[test]
+    fn a_right_press_made_during_a_left_press_is_not_a_right_click() {
+        let press = RightPress {
+            during_left_press: true,
+            ..RIGHT_PRESS
+        };
+        assert_eq!(right_click(press, (0, 100.0, 100.0), false), None);
+    }
+
+    #[test]
+    fn a_right_release_during_a_left_press_is_not_a_right_click() {
+        assert_eq!(right_click(RIGHT_PRESS, (0, 100.0, 100.0), true), None);
+    }
+
+    #[test]
+    fn making_the_export_image_keeps_the_edit_mode_off() {
+        // Its snapshot would otherwise hold the highlight.
+        let state = editing_in(Mode::Crosshair);
+        assert!(!edit_mode(&state, false, true));
+    }
+
+    #[test]
+    fn the_session_help_says_a_right_click_removes_an_annotation() {
+        let session = help_lines(Mode::Crosshair, true);
+        assert!(
+            session
+                .iter()
+                .any(|l| l.starts_with("Right-click") && names_key(l, "Ctrl")),
+            "{session:?}"
+        );
+    }
+
+    #[test]
+    fn the_quick_help_does_not_offer_to_remove_annotations() {
+        let quick = help_lines(Mode::Crosshair, false);
+        assert!(
+            !quick.iter().any(|l| l.contains("Right-click")),
+            "{quick:?}"
+        );
     }
 
     // ---- brackets ------------------------------------------------------
@@ -3084,7 +3403,7 @@ mod tests {
     /// Which guide labels on monitor 0 show, in placement order, with no
     /// export region unless `region` says otherwise.
     fn labels_shown(annotations: &[Annotation], region: Option<Rect>) -> Vec<bool> {
-        placed_marks(annotations, 0, SCREEN, region, FONT)
+        placed_marks(annotations, 0, SCREEN, region, FONT, None)
             .iter()
             .map(|mark| !mark.text.is_empty())
             .collect()
@@ -3239,5 +3558,32 @@ mod tests {
         let mark = annotation_mark(&guide, SCREEN, None, FONT);
         assert_eq!(mark.chip_x, 412.0 + GUIDE_LABEL_OFFSET);
         assert_eq!(mark.chip_y + FONT.height, 1080.0 - GUIDE_LABEL_OFFSET);
+    }
+
+    // ---- the edit mode's highlight -------------------------------------
+
+    #[test]
+    fn the_highlighted_annotation_is_marked_on_its_own_monitor_only() {
+        let annotations = [
+            placed_guide(1, Orientation::Vertical, 400.0),
+            placed_guide(0, Orientation::Vertical, 100.0),
+            placed_guide(0, Orientation::Vertical, 800.0),
+        ];
+        let highlighted = |monitor, index| {
+            placed_marks(&annotations, monitor, SCREEN, None, FONT, Some(index))
+                .iter()
+                .map(|mark| mark.highlighted)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(highlighted(0, 2), vec![false, true]);
+        assert_eq!(highlighted(0, 0), vec![false, false]);
+        assert_eq!(highlighted(1, 0), vec![true]);
+    }
+
+    #[test]
+    fn with_no_highlight_no_mark_is_highlighted() {
+        let annotations = [placed_guide(0, Orientation::Vertical, 100.0)];
+        let marks = placed_marks(&annotations, 0, SCREEN, None, FONT, None);
+        assert!(marks.iter().all(|mark| !mark.highlighted));
     }
 }

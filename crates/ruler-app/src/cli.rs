@@ -129,6 +129,13 @@ KEYS
                    rays stop at it and snapping catches it
     Shift          Hold in session mode to measure to guides only: the
                    crosshair and snapping ignore detected edges
+    Right-click    In session mode, remove the annotation under the
+                   pointer, the latest placed if several are: a rectangle
+                   by its outline, a guide or a distance by its line, a
+                   point by itself. Ctrl+Z puts it back
+    Ctrl           Hold in session mode (Cmd too on macOS) to edit: the
+                   live measurement hides, the annotation a right-click
+                   would remove is highlighted and a click places nothing
     ? or H         Toggle the shortcut overlay
     Esc / Q        Quit; in session mode, Esc leaves the session first
 ",
@@ -163,6 +170,7 @@ pub const KEYS: &[&str] = &[
     "Ctrl+Shift+Z",
     "G",
     "Shift",
+    "Ctrl",
     "Esc",
     "Q",
 ];

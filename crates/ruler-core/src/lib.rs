@@ -12,6 +12,7 @@ pub mod clipboard;
 pub mod color;
 pub mod edges;
 pub mod geometry;
+pub mod hit;
 pub mod measure;
 pub mod regions;
 pub mod state;
