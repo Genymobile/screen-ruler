@@ -134,8 +134,12 @@ KEYS
                    by its outline, a guide or a distance by its line, a
                    point by itself. Ctrl+Z puts it back
     Ctrl           Hold in session mode (Cmd too on macOS) to edit: the
-                   live measurement hides, the annotation a right-click
-                   would remove is highlighted and a click places nothing
+                   live measurement hides, the annotations show their
+                   handles, the one under the pointer is highlighted and a
+                   click places nothing. Drag a handle, or a guide, to move
+                   it: it snaps as when placed, Esc puts it back, Ctrl+Z
+                   undoes the move. A rectangle dropped without area goes
+                   back; Ctrl+C waits for the drop
     ? or H         Toggle the shortcut overlay
     Esc / Q        Quit; in session mode, Esc leaves the session first
 ",

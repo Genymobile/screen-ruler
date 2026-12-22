@@ -10,12 +10,17 @@ export global Theme {
     out property <color> guide: self.accent;
     out property <color> guide-outline: #FFFFFF66;
     // The edit mode's highlight of the annotation a right-click would
-    // remove: the brand violet, apart from the accent the marks are drawn
-    // in, and translucent so that the mark under it stays readable. Its
-    // light outline keeps it visible on dark screens, where the violet alone
-    // has about 3:1 contrast.
-    out property <color> highlight: #5B3BD6B3;
+    // remove and a drag would move: the brand violet, apart from the accent
+    // the marks are drawn in, and translucent so that the mark under it
+    // stays readable. Its light outline keeps it visible on dark screens,
+    // where the violet alone has about 3:1 contrast.
+    out property <color> highlight: self.handle.with-alpha(0.7);
     out property <color> highlight-outline: #FFFFFF99;
+    // The edit mode's handles: squares edged in the brand violet, opaque,
+    // on a light face, the one under the pointer filled in the violet.
+    out property <color> handle: #5B3BD6;
+    out property <color> handle-face: white;
+    out property <length> handle-size: 7px;
     out property <color> text: white;
     out property <color> panel: #1A1A1AE6;
     out property <color> shadow: #00000038;
