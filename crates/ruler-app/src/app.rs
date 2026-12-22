@@ -18,20 +18,22 @@ use ruler_core::clipboard::{self, Copied, Payload};
 use ruler_core::color::{KernelCache, Sample};
 use ruler_core::edges;
 use ruler_core::geometry::{Point, Rect};
+use ruler_core::hit::{Corner, End, Grip, Side};
 use ruler_core::state::{
-    format_distance, format_guide, format_size, shows_delta_breakdown, Annotation, AnnotationKind,
-    Command, Control, Destructive, DragState, Guide, GuidePair, GuidePlacement, MeasuredTo, Mode,
-    Orientation, RulerState, HELP_FADE, MODE_COUNT,
+    format_distance, format_guide, format_size, placeable, shows_delta_breakdown, Annotation,
+    AnnotationKind, Command, Control, Destructive, DragState, Guide, GuidePair, GuidePlacement,
+    MeasuredTo, Mode, Moving, Orientation, RulerState, HELP_FADE, MODE_COUNT,
 };
 use slint::platform::Key;
+use slint::winit_030::winit::window::CursorIcon;
 use slint::winit_030::WinitWindowAccessor;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
 
 use crate::analysis;
 use crate::export::{self, Placement};
 use crate::input::{self, Wheel};
-use crate::surface::{LogicalRays, Surface};
-use crate::{AnnotationMark, Dial, MarkKind, Overlay, Rays};
+use crate::surface::{LogicalRays, Snapping, Surface};
+use crate::{AnnotationMark, Dial, Handle, MarkKind, Overlay, PointerShape, Rays};
 
 /// Redraw interval while something animates (the edge preview and help
 /// fades), while a session message is up, until it expires, and while a
@@ -95,6 +97,9 @@ pub struct App {
     help_models: Vec<Rc<VecModel<SharedString>>>,
     /// Each window's placed annotations.
     annotation_models: Vec<Rc<VecModel<AnnotationMark>>>,
+    /// The pointer shape each window was last given, set on the window as
+    /// soon as it changes: see [`set_cursor`].
+    pointer_shapes: Vec<PointerShape>,
     recompute_timer: Timer,
     frame_timer: Timer,
 }
@@ -132,6 +137,7 @@ impl App {
             dial_models: (0..count).map(|_| Rc::new(VecModel::default())).collect(),
             help_models: (0..count).map(|_| Rc::new(VecModel::default())).collect(),
             annotation_models: (0..count).map(|_| Rc::new(VecModel::default())).collect(),
+            pointer_shapes: vec![PointerShape::Arrow; count],
             recompute_timer: Timer::default(),
             frame_timer: Timer::default(),
         }));
@@ -164,12 +170,7 @@ impl App {
         if let Some(width) = self.window_logical_width(monitor) {
             self.surfaces[monitor].reconcile_scale(width);
         }
-        // A drag belongs to the monitor it started on: another window's
-        // coordinates are in a different space, so they cannot extend it.
-        if self.state.drag.active && self.state.drag.monitor != monitor {
-            return;
-        }
-        if self.state.export_drag.active && self.state.export_drag.monitor != monitor {
+        if held_elsewhere(&self.state, monitor) {
             return;
         }
         self.hovered = Some(monitor);
@@ -187,14 +188,22 @@ impl App {
     /// Recomputes what the current mode derives from the pointer: the
     /// snapped point and the container under it, and where the guide being
     /// placed would land, and the free corner of a rectangle being dragged,
-    /// which follows the snapped point. Called whenever one of these may
-    /// change without a pointer move too: a dial, a new edge map, the
+    /// which follows the snapped point; and where the part of an annotation
+    /// being moved lands, measured again there. Called whenever one of these
+    /// may change without a pointer move too: a dial, a new edge map, the
     /// guides, Shift.
     fn refresh_derived(&mut self) {
         let Some(pointer) = self.state.pointer else {
             return;
         };
         let surface = &self.surfaces[pointer.monitor];
+        let press = self.press.map(|(_, x, y)| (x, y));
+        if let Some((annotation, grip)) =
+            moved_by_pointer(&self.state, surface, &mut self.kernels, press, pointer)
+        {
+            self.state.move_to(annotation, grip);
+        }
+        // After the move: a moved guide moves what snaps.
         let guides = self.state.guides();
         let measured_to = self.state.measured_to();
         if let Some(guide) = &mut self.state.guide {
@@ -248,6 +257,12 @@ impl App {
         self.state.snapped.or(self.state.pointer)
     }
 
+    /// The pointer went onto the panel or the session controls, or off
+    /// them: what is hot changes, with no pointer move on the canvas.
+    fn pointer_over_chrome_changed(&mut self) {
+        self.render();
+    }
+
     fn pointer_left(&mut self, monitor: usize) {
         if self.hovered == Some(monitor) {
             self.hovered = None;
@@ -258,13 +273,18 @@ impl App {
     fn pointer_pressed(&mut self, monitor: usize, x: f32, y: f32) {
         // Starting a measurement is a sign the help has been read.
         self.dismiss_help();
-        let target = press_target(&self.state, self.editing());
+        let at = Point { monitor, x, y };
+        let target = press_target(&self.state, self.editing(), at);
         // Not even recorded, so that its release does nothing either.
         if target == PressTarget::Nothing {
             return;
         }
         self.press = Some((monitor, x, y));
         match target {
+            PressTarget::Move => {
+                self.state.start_move(at);
+                self.render();
+            }
             PressTarget::Export => {
                 // The region is the screens' own pixels, so nothing snaps.
                 self.state.export_drag = DragState::pressed(monitor, (x, y), (x, y));
@@ -292,17 +312,27 @@ impl App {
         let Some((pressed_on, px, py)) = self.press.take() else {
             return;
         };
-        // Acting on release, not press: a click is only a click once the
-        // button comes back up without the pointer having travelled.
-        let click = pressed_on == monitor && input::is_click((px, py), (x, y));
-        // The press was recorded, so it was not made in the edit mode: it
-        // finishes what it started, even if Ctrl went down since.
-        match press_target(&self.state, false) {
-            PressTarget::Export => self.finish_export(click),
-            PressTarget::Drag => self.finish_drag(click),
-            PressTarget::Guide if click => self.state.place_guide(monitor),
-            PressTarget::Click if click => self.click(monitor, x, y),
-            PressTarget::Guide | PressTarget::Click | PressTarget::Nothing => {}
+        if self.state.moving().is_some() {
+            // One undoable edit, made even if Ctrl went up since the press,
+            // or none when the pointer did not travel.
+            self.state.finish_move();
+        } else {
+            // Acting on release, not press: a click is only a click once the
+            // button comes back up without the pointer having travelled.
+            let click = pressed_on == monitor && input::is_click((px, py), (x, y));
+            // The press was not made in the edit mode, or it would be a move
+            // or not recorded: it finishes what it started, even if Ctrl went
+            // down since.
+            match press_target(&self.state, false, Point { monitor, x, y }) {
+                PressTarget::Export => self.finish_export(click),
+                PressTarget::Drag => self.finish_drag(click),
+                PressTarget::Guide if click => self.state.place_guide(monitor),
+                PressTarget::Click if click => self.click(monitor, x, y),
+                PressTarget::Guide
+                | PressTarget::Click
+                | PressTarget::Move
+                | PressTarget::Nothing => {}
+            }
         }
         // A guide placed under the pointer snaps it at once.
         self.refresh_derived();
@@ -348,14 +378,12 @@ impl App {
         )
     }
 
-    /// The annotation the edit mode highlights: the one under the pointer,
-    /// which a right-click there would remove.
-    fn highlighted(&self) -> Option<usize> {
-        let pointer = self.state.pointer?;
-        if !self.editing() || self.hovered != Some(pointer.monitor) {
-            return None;
-        }
-        self.state.hit_annotation(pointer)
+    /// What the edit mode marks now; see [`edit_marks`].
+    fn edit_marks(&self) -> EditMarks {
+        let over_chrome = self
+            .hovered
+            .is_some_and(|monitor| self.windows[monitor].get_pointer_over_chrome());
+        edit_marks(&self.state, self.editing(), self.hovered, over_chrome)
     }
 
     fn finish_drag(&mut self, click: bool) {
@@ -426,11 +454,22 @@ impl App {
 
     /// Forgets the press in progress and the drag or selection it would
     /// finish, so that its release neither clicks, confirms nor places
-    /// anything.
+    /// anything; a move in progress too ([`Self::cancel_move`]).
     fn cancel_drag(&mut self) {
+        self.cancel_move();
         self.press = None;
         self.previous_drag = None;
         self.state.drag = DragState::default();
+    }
+
+    /// Puts the annotation being moved, if any, back where it was, and
+    /// forgets the press that moves it, so that its release records nothing.
+    /// A guide put back moves what snaps.
+    fn cancel_move(&mut self) {
+        if self.state.cancel_move() {
+            self.press = None;
+            self.refresh_derived();
+        }
     }
 
     /// Copies a finished rectangle selection and quits. Quick mode only: a
@@ -471,13 +510,7 @@ impl App {
         match self.state.mode {
             Mode::Crosshair => {
                 if let Some(rays) = self.rays_at(monitor, x, y) {
-                    let kind = AnnotationKind::Crosshair {
-                        north: y - rays.north,
-                        south: y + rays.south,
-                        west: x - rays.west,
-                        east: x + rays.east,
-                        measured_to: self.state.measured_to(),
-                    };
+                    let kind = rays.crosshair((x, y), self.state.measured_to());
                     self.place(Point { monitor, x, y }, kind);
                 }
             }
@@ -664,16 +697,24 @@ impl App {
     }
 
     fn markdown_clicked(&mut self) {
-        self.copy_markdown();
+        self.copy();
         self.process_commands();
         self.render();
     }
 
-    /// Copies every annotation as Markdown, then quits: the MD button, and
-    /// Ctrl+C in a session.
-    fn copy_markdown(&mut self) {
-        self.state.cancel_hold();
-        self.state.copy_annotations();
+    /// Ctrl+C and the MD button: copies what [`copy_step`] says, then quits.
+    fn copy(&mut self) {
+        match copy_step(&self.state) {
+            CopyStep::Ignore => self.state.show_feedback(MOVE_COPY_FEEDBACK),
+            CopyStep::Annotations => {
+                self.state.cancel_hold();
+                self.state.copy_annotations();
+            }
+            CopyStep::Measurement => {
+                let size = self.live_crosshair().map(|(_, rays)| rays.size());
+                self.state.copy_and_quit(size);
+            }
+        }
     }
 
     fn image_clicked(&mut self) {
@@ -806,6 +847,7 @@ impl App {
             true
         } else if is(Key::Escape) {
             match escape_step(&self.state) {
+                EscapeStep::CancelMove => self.cancel_move(),
                 EscapeStep::CancelGuide => {
                     self.cancel_drag();
                     self.state.cancel_guide();
@@ -827,17 +869,22 @@ impl App {
             self.toggle_session(Destructive::ToggleSession);
             true
         } else if self.state.session && (text.eq_ignore_ascii_case("z") || text == "\u{1a}") {
-            // Ctrl+Z or Z undoes, Ctrl+Shift+Z redoes. A half-placed
-            // distance goes first, as with Esc. With Ctrl held, Z can arrive
-            // as its control character U+001A.
-            if ctrl && shift {
-                if !self.redo() {
-                    self.state.show_feedback("Nothing to redo");
+            // Ctrl+Z or Z undoes, Ctrl+Shift+Z redoes. A move in progress or
+            // a half-placed distance goes first, as with Esc. With Ctrl held,
+            // Z can arrive as its control character U+001A.
+            match undo_step(&self.state, ctrl && shift) {
+                UndoStep::CancelMove => self.cancel_move(),
+                UndoStep::Redo => {
+                    if !self.redo() {
+                        self.state.show_feedback("Nothing to redo");
+                    }
                 }
-            } else if self.state.distance_anchor.is_some() {
-                self.state.distance_anchor = None;
-            } else if !self.undo() {
-                self.state.show_feedback("Nothing to undo");
+                UndoStep::DropAnchor => self.state.distance_anchor = None,
+                UndoStep::Undo => {
+                    if !self.undo() {
+                        self.state.show_feedback("Nothing to undo");
+                    }
+                }
             }
             // An undone or redone guide, placed or removed, moves what
             // snaps.
@@ -858,12 +905,7 @@ impl App {
             self.toggle_export();
             true
         } else if copies {
-            if self.state.session {
-                self.copy_markdown();
-            } else {
-                let size = self.live_crosshair().map(|(_, rays)| rays.size());
-                self.state.copy_and_quit(size);
-            }
+            self.copy();
             true
         } else {
             false
@@ -1122,6 +1164,14 @@ impl App {
                 }
                 return live;
             }
+            // While a move is in progress, the moved annotation is its own
+            // live mark.
+            LiveLayer::Move(hint) => {
+                if monitor == self.state.active_monitor {
+                    live.hint = Some(hint);
+                }
+                return live;
+            }
             // In the edit mode the measurement hides, so that it covers
             // neither the annotations nor the one highlighted.
             LiveLayer::Edit => {
@@ -1242,7 +1292,7 @@ impl App {
         }
         let pairs = self.state.guide_pairs();
         let guides = self.state.guides();
-        let highlighted = self.highlighted();
+        let edit = self.edit_marks();
         let prompt = self.state.destructive_prompt().unwrap_or_default();
         let progress = self.state.hold_progress(Instant::now());
         let feedback = self.state.feedback_message().unwrap_or_default();
@@ -1334,6 +1384,12 @@ impl App {
                 None => window.set_chip_text(SharedString::new()),
             }
             window.set_hint_text(live.hint.unwrap_or_default().into());
+            let shape = edit.pointer_shape_on(monitor);
+            window.set_pointer_shape(shape);
+            if self.pointer_shapes[monitor] != shape {
+                self.pointer_shapes[monitor] = shape;
+                set_cursor(window, shape);
+            }
 
             window.set_session(self.state.session);
             window.set_export_armed(self.state.export_armed);
@@ -1342,14 +1398,8 @@ impl App {
             if let Some(screen) = self.window_rect(monitor) {
                 let region = self.export_region_on(monitor);
                 let font = ChipFont::of(window);
-                let placed = placed_marks(
-                    &self.state.annotations,
-                    monitor,
-                    screen,
-                    region,
-                    font,
-                    highlighted,
-                );
+                let placed =
+                    placed_marks(&self.state.annotations, monitor, screen, region, font, edit);
                 // Drawn with the annotations, so the image export has them.
                 let part = export_part(screen, region);
                 let shown: Vec<GuidePair> = pairs
@@ -1549,17 +1599,24 @@ enum PressTarget {
     Drag,
     /// A click mode's measurement.
     Click,
-    /// Nothing: a press in the edit mode, kept for moving an annotation.
+    /// A part of a placed annotation, in the edit mode: a drag moves it.
+    Move,
+    /// Nothing: a press in the edit mode on no part that moves.
     Nothing,
 }
 
-/// What a press acts on now, given whether the edit mode ([`edit_mode`]) is
-/// on. In the edit mode it places nothing. Otherwise the export and the
-/// guide come before the mode: each takes the next click over from it until
-/// it is done or cancelled.
-fn press_target(state: &RulerState, editing: bool) -> PressTarget {
+/// What a press at `at` acts on now, given whether the edit mode
+/// ([`edit_mode`]) is on. In the edit mode it places nothing: it moves the
+/// part of an annotation under it ([`RulerState::grip_at`]), unless that is
+/// none or a distance's connector. Otherwise the export and the guide come
+/// before the mode: each takes the next click over from it until it is done
+/// or cancelled.
+fn press_target(state: &RulerState, editing: bool, at: Point) -> PressTarget {
     if editing {
-        PressTarget::Nothing
+        match state.grip_at(at) {
+            Some((_, grip)) if grip.moves() => PressTarget::Move,
+            _ => PressTarget::Nothing,
+        }
     } else if state.export_armed {
         PressTarget::Export
     } else if state.guide.is_some() {
@@ -1598,9 +1655,117 @@ fn right_click(
 /// Whether the edit mode is on: the state's edit mode ([`RulerState::editing`]),
 /// unless a left press is in progress (`pressing`), which finishes first, or
 /// the export's image is being made (`making_image`), whose snapshot must not
-/// hold the highlight.
+/// hold the highlight or the handles. A move in progress is a left press: it
+/// keeps its own marks ([`edit_marks`]) until it ends.
 fn edit_mode(state: &RulerState, pressing: bool, making_image: bool) -> bool {
     state.editing() && !pressing && !making_image
+}
+
+/// Whether the annotation being moved follows the pointer, at `pointer`,
+/// the left press having been at `press`: once the pointer has travelled
+/// past a click's reach, and from then on even if it comes back, on the
+/// annotation's own monitor only. Until then a press and release is a click,
+/// which moves nothing, not even onto a nearby edge.
+fn move_follows(moving: &Moving, press: Option<(f32, f32)>, pointer: Point) -> bool {
+    let travelled = moving.travelled
+        || press.is_some_and(|press| !input::is_click(press, (pointer.x, pointer.y)));
+    travelled && pointer.monitor == moving.before.at.monitor
+}
+
+/// What the edit mode marks: the monitor whose annotations show their
+/// handles, and the annotation, by index, and its part that are hot. The hot
+/// annotation is highlighted, its hot part's handle is filled, and the
+/// pointer shows which way that part moves.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct EditMarks {
+    handles_on: Option<usize>,
+    hot: Option<(usize, Grip)>,
+    /// The monitor of the hot annotation: the window whose pointer shape
+    /// changes.
+    hot_on: Option<usize>,
+}
+
+impl EditMarks {
+    /// The pointer's shape on `monitor`'s window: which way the hot part
+    /// moves there, the arrow elsewhere.
+    fn pointer_shape_on(&self, monitor: usize) -> PointerShape {
+        match self.hot {
+            Some((_, grip)) if self.hot_on == Some(monitor) => pointer_shape(grip),
+            _ => PointerShape::Arrow,
+        }
+    }
+}
+
+/// What the edit mode marks now ([`EditMarks`]). While a move is in progress,
+/// the moved annotation and the part dragged, whether Ctrl is still held or
+/// not. Otherwise, in the edit mode (`editing`, see [`edit_mode`]), the
+/// annotations on the `hovered` monitor, and the part under the pointer
+/// there, which a drag would move and a right-click would remove with its
+/// annotation, unless the pointer is `over_chrome`, the panel or the session
+/// controls, whose buttons take its presses. Nothing outside the edit mode.
+fn edit_marks(
+    state: &RulerState,
+    editing: bool,
+    hovered: Option<usize>,
+    over_chrome: bool,
+) -> EditMarks {
+    if let Some(moving) = state.moving() {
+        let monitor = moving.before.at.monitor;
+        return EditMarks {
+            handles_on: Some(monitor),
+            hot: Some((moving.index, moving.grip_now)),
+            hot_on: Some(monitor),
+        };
+    }
+    if !editing {
+        return EditMarks::default();
+    }
+    let pointer = state
+        .pointer
+        .filter(|p| Some(p.monitor) == hovered && !over_chrome);
+    EditMarks {
+        handles_on: hovered,
+        hot: pointer.and_then(|p| state.grip_at(p)),
+        hot_on: pointer.map(|p| p.monitor),
+    }
+}
+
+/// The pointer's shape over `grip`: which way it moves. Left and right on a
+/// vertical side or guide, up and down on a horizontal one, along the
+/// diagonal through a corner, all ways on a point or a distance's end, and
+/// the arrow on a distance's connector, which moves nothing.
+fn pointer_shape(grip: Grip) -> PointerShape {
+    match grip {
+        Grip::Point | Grip::End(_) => PointerShape::Move,
+        Grip::Side(Side::Left | Side::Right) | Grip::Line(Orientation::Vertical) => {
+            PointerShape::Ew
+        }
+        Grip::Side(Side::Top | Side::Bottom) | Grip::Line(Orientation::Horizontal) => {
+            PointerShape::Ns
+        }
+        Grip::Corner(Corner::TopLeft | Corner::BottomRight) => PointerShape::Nwse,
+        Grip::Corner(Corner::TopRight | Corner::BottomLeft) => PointerShape::Nesw,
+        Grip::Connector => PointerShape::Arrow,
+    }
+}
+
+/// The handle that marks `grip`, filled while it is hot. A guide's line and
+/// a distance's connector have none.
+fn handle(grip: Grip) -> Handle {
+    match grip {
+        Grip::Point => Handle::Point,
+        Grip::End(End::A) => Handle::A,
+        Grip::End(End::B) => Handle::B,
+        Grip::Side(Side::Left) => Handle::Left,
+        Grip::Side(Side::Top) => Handle::Top,
+        Grip::Side(Side::Right) => Handle::Right,
+        Grip::Side(Side::Bottom) => Handle::Bottom,
+        Grip::Corner(Corner::TopLeft) => Handle::TopLeft,
+        Grip::Corner(Corner::TopRight) => Handle::TopRight,
+        Grip::Corner(Corner::BottomRight) => Handle::BottomRight,
+        Grip::Corner(Corner::BottomLeft) => Handle::BottomLeft,
+        Grip::Line(_) | Grip::Connector => Handle::None,
+    }
 }
 
 /// What a window shows over the placed annotations, besides the session's
@@ -1611,6 +1776,8 @@ enum LiveLayer {
     Export,
     /// The preview of the guide being placed, and its hint.
     Guide(GuidePlacement),
+    /// A move's hint alone: the moved annotation is drawn with the others.
+    Move(&'static str),
     /// The edit mode's hint alone: see [`edit_mode`].
     Edit,
     /// The current mode's live measurement.
@@ -1619,12 +1786,15 @@ enum LiveLayer {
 
 /// What a window shows now, given whether the edit mode is on. The export
 /// and the guide come first, as each takes the next click over; the edit
-/// mode is never on with them.
+/// mode and a move are never on with them. A move keeps the live measurement
+/// hidden, as the edit mode it starts in does, even once Ctrl is let go.
 fn live_layer(state: &RulerState, editing: bool) -> LiveLayer {
     if state.export_armed {
         LiveLayer::Export
     } else if let Some(guide) = state.guide {
         LiveLayer::Guide(guide)
+    } else if let Some(moving) = state.moving() {
+        LiveLayer::Move(move_hint(moving, state.move_measured_to()))
     } else if editing {
         LiveLayer::Edit
     } else {
@@ -1635,6 +1805,8 @@ fn live_layer(state: &RulerState, editing: bool) -> LiveLayer {
 /// What one press of Esc undoes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EscapeStep {
+    /// Put the annotation being moved back where it was.
+    CancelMove,
     CancelGuide,
     CancelExport,
     CancelDrag,
@@ -1645,11 +1817,15 @@ enum EscapeStep {
     Discard,
 }
 
-/// Esc steps back one level at a time: the guide being placed, the image
-/// export, a drag in progress, a half-placed distance or a pending selection,
-/// before leaving.
+/// Esc steps back one level at a time: a move in progress, the guide being
+/// placed, the image export, a drag in progress, a half-placed distance or a
+/// pending selection, before leaving. A move is never on with the guide or
+/// the export, which each cancel it, but it goes first all the same: it is
+/// the press in progress.
 fn escape_step(state: &RulerState) -> EscapeStep {
-    if state.guide.is_some() {
+    if state.moving().is_some() {
+        EscapeStep::CancelMove
+    } else if state.guide.is_some() {
         EscapeStep::CancelGuide
     } else if state.export_armed {
         EscapeStep::CancelExport
@@ -1662,6 +1838,99 @@ fn escape_step(state: &RulerState) -> EscapeStep {
     } else {
         EscapeStep::Discard
     }
+}
+
+/// What one press of Z or Ctrl+Z, or Ctrl+Shift+Z (`redo`), does in a session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UndoStep {
+    /// Put the annotation being moved back where it was, and nothing more.
+    CancelMove,
+    Redo,
+    /// Drop the half-placed distance's point A.
+    DropAnchor,
+    Undo,
+}
+
+/// A move in progress goes first, as with Esc: undoing an edit under it
+/// would be undoing something the user is not looking at. Then a redo, or a
+/// half-placed distance before the edits it is not part of.
+fn undo_step(state: &RulerState, redo: bool) -> UndoStep {
+    if state.moving().is_some() {
+        UndoStep::CancelMove
+    } else if redo {
+        UndoStep::Redo
+    } else if state.distance_anchor.is_some() {
+        UndoStep::DropAnchor
+    } else {
+        UndoStep::Undo
+    }
+}
+
+/// What Ctrl+C, or the MD button, copies now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CopyStep {
+    /// Nothing, while a move is in progress: the moved annotation is
+    /// neither where it was nor dropped yet. Says so ([`MOVE_COPY_FEEDBACK`]).
+    Ignore,
+    /// Every annotation as Markdown, in a session.
+    Annotations,
+    /// The live measurement, in quick mode.
+    Measurement,
+}
+
+/// See [`CopyStep`].
+fn copy_step(state: &RulerState) -> CopyStep {
+    if state.moving().is_some() {
+        CopyStep::Ignore
+    } else if state.session {
+        CopyStep::Annotations
+    } else {
+        CopyStep::Measurement
+    }
+}
+
+/// The feedback when Ctrl+C is ignored during a move.
+const MOVE_COPY_FEEDBACK: &str = "Drop the annotation first, then copy";
+
+/// Whether a pointer move on `monitor`'s window is ignored: while a drag, an
+/// export drag or a move belongs to another monitor. Another window's
+/// coordinates are in a different space, so they cannot extend it; a moved
+/// part stays on its annotation's monitor, where it was last.
+fn held_elsewhere(state: &RulerState, monitor: usize) -> bool {
+    let drag = state.drag.active && state.drag.monitor != monitor;
+    let export = state.export_drag.active && state.export_drag.monitor != monitor;
+    let moving = state
+        .moving()
+        .is_some_and(|moving| moving.before.at.monitor != monitor);
+    drag || export || moving
+}
+
+/// The annotation being moved, with its dragged part where the pointer, at
+/// `pointer`, puts it on `surface`, its monitor, and the grip on it there;
+/// the left press was at `press`. It snaps with the snap distance, onto the
+/// guides, and onto what the move measures to
+/// ([`RulerState::move_measured_to`], not the current mode's). `None` when
+/// no move is in progress, when it does not follow the pointer yet
+/// ([`move_follows`]), or when the part cannot land there.
+fn moved_by_pointer(
+    state: &RulerState,
+    surface: &Surface,
+    kernels: &mut KernelCache,
+    press: Option<(f32, f32)>,
+    pointer: Point,
+) -> Option<(Annotation, Grip)> {
+    let moving = state.moving()?;
+    if !move_follows(moving, press, pointer) {
+        return None;
+    }
+    let guides = state.guides();
+    let snapping = Snapping {
+        radius: state.snap_distance,
+        guides: &guides,
+        measured_to: state.move_measured_to(),
+    };
+    let to = (pointer.x, pointer.y);
+    surface.move_annotation(kernels, &moving.before, moving.grip, to, &snapping)
 }
 
 /// Snapshots `window` with only its screenshot and placed annotations drawn,
@@ -1683,12 +1952,38 @@ fn snapshot_region(
         .ok_or_else(|| "the region is outside the window".to_string())
 }
 
+/// Shows `shape` as `window`'s pointer at once. The canvas's `mouse-cursor`
+/// takes it too, but Slint applies that only while it handles a pointer
+/// event: a change made from the keyboard, Ctrl pressed or let go, Esc or Z
+/// during a move, would otherwise show only once the pointer moves. Slint
+/// then sets the same shape again, so the two never disagree.
+fn set_cursor(window: &Overlay, shape: PointerShape) {
+    let icon = cursor_icon(shape);
+    window
+        .window()
+        .with_winit_window(|winit| winit.set_cursor(icon));
+}
+
+/// The window system's cursor for `shape`, as the canvas's `mouse-cursor`
+/// maps it in `overlay.slint`, and Slint's winit backend maps that.
+fn cursor_icon(shape: PointerShape) -> CursorIcon {
+    match shape {
+        PointerShape::Arrow => CursorIcon::Default,
+        PointerShape::Move => CursorIcon::Move,
+        PointerShape::Ew => CursorIcon::EwResize,
+        PointerShape::Ns => CursorIcon::NsResize,
+        PointerShape::Nwse => CursorIcon::NwseResize,
+        PointerShape::Nesw => CursorIcon::NeswResize,
+    }
+}
+
 /// Routes one window's callbacks to the app, tagged with its monitor.
 fn wire(window: &Overlay, monitor: usize) {
     window.on_pointer_moved(move |x, y| with_app(|app| app.pointer_moved(monitor, x, y)));
     window.on_pointer_pressed(move |x, y| with_app(|app| app.pointer_pressed(monitor, x, y)));
     window.on_pointer_released(move |x, y| with_app(|app| app.pointer_released(monitor, x, y)));
     window.on_pointer_left(move || with_app(|app| app.pointer_left(monitor)));
+    window.on_pointer_over_chrome_changed(|| with_app(App::pointer_over_chrome_changed));
     window.on_right_pressed(move |x, y| with_app(|app| app.right_pressed(monitor, x, y)));
     window.on_right_released(move |x, y| with_app(|app| app.right_released(monitor, x, y)));
     window.on_wheel(|delta| with_app(|app| app.wheel(delta)));
@@ -1844,6 +2139,10 @@ fn help_lines(mode: Mode, session: bool) -> Vec<SharedString> {
     if session {
         lines.push("Hold Shift — measure to guides only, ignoring detected edges".into());
         lines.push(
+            "Hold Ctrl — show the handles  ·  drag one, or a guide, to move it, Esc puts it back"
+                .into(),
+        );
+        lines.push(
             "Right-click — remove an annotation  ·  hold Ctrl to see which, Ctrl+Z puts it back"
                 .into(),
         );
@@ -1866,15 +2165,15 @@ fn help_lines(mode: Mode, session: bool) -> Vec<SharedString> {
 ///
 /// `screen`, `region` and `font` are as for [`annotation_mark`], so the
 /// rule holds in an image export too, where labels move into the region.
-/// `highlighted` is the index in `annotations` of the one the edit mode
-/// highlights, if any.
+/// `edit` says which annotations show their handles, and which one is
+/// highlighted, its hot part's handle filled.
 fn placed_marks(
     annotations: &[Annotation],
     monitor: usize,
     screen: Rect,
     region: Option<Rect>,
     font: ChipFont,
-    highlighted: Option<usize>,
+    edit: EditMarks,
 ) -> Vec<AnnotationMark> {
     let mut shown_labels: Vec<Rect> = Vec::new();
     annotations
@@ -1883,7 +2182,12 @@ fn placed_marks(
         .filter(|(_, a)| a.at.monitor == monitor)
         .map(|(index, annotation)| {
             let mut mark = annotation_mark(annotation, screen, region, font);
-            mark.highlighted = highlighted == Some(index);
+            // A guide's highlight band is its handle.
+            mark.handles = edit.handles_on == Some(monitor) && mark.kind != MarkKind::Guide;
+            if let Some((_, grip)) = edit.hot.filter(|(hot, _)| *hot == index) {
+                mark.highlighted = true;
+                mark.hot_handle = handle(grip);
+            }
             if mark.kind == MarkKind::Guide && !mark.text.is_empty() {
                 // The label as `GuideLine` draws it.
                 let label = Rect {
@@ -2365,12 +2669,6 @@ fn notations(sample: &Sample) -> SharedString {
     sample.notations().join("\n").into()
 }
 
-/// Whether a rectangle is worth placing as an annotation: anything but a
-/// point. A line, under a pixel on one side only, still measures its length.
-fn placeable(rect: &Rect) -> bool {
-    rect.width >= 1.0 || rect.height >= 1.0
-}
-
 /// The live marks one window shows, in its logical px.
 struct Live {
     crosshair: Option<(f32, f32, LogicalRays)>,
@@ -2409,7 +2707,30 @@ impl Default for Live {
 const GUIDES_ONLY_HINT: &str = "Shift held: measuring to guides only, detected edges ignored";
 
 /// The bottom hint in the edit mode, while Ctrl is held.
-const EDIT_HINT: &str = "Ctrl held: right-click removes the highlighted annotation";
+const EDIT_HINT: &str = "Ctrl held: drag a handle or a guide to move it · right-click removes";
+
+/// The bottom hint while an annotation is moved, when Shift changes nothing
+/// it measures.
+const MOVE_HINT: &str = "Release to drop it · Esc puts it back";
+
+/// The bottom hint while `moving` is moved and the move measures to
+/// `measured_to`: [`GUIDES_ONLY_HINT`] while Shift is held, on what Shift
+/// changes, a rectangle, a distance or a crosshair, as when they are placed;
+/// [`MOVE_HINT`] otherwise. A guide snaps onto edges and a colour sample
+/// measures to nothing, with or without Shift.
+fn move_hint(moving: &Moving, measured_to: MeasuredTo) -> &'static str {
+    let shift_counts = matches!(
+        moving.before.kind,
+        AnnotationKind::Rect { .. }
+            | AnnotationKind::Distance { .. }
+            | AnnotationKind::Crosshair { .. }
+    );
+    if shift_counts && measured_to == MeasuredTo::GuidesOnly {
+        GUIDES_ONLY_HINT
+    } else {
+        MOVE_HINT
+    }
+}
 
 /// The chip's usual place: just below and right of its anchor.
 const CHIP_OFFSET: (f32, f32) = (14.0, 4.0);
@@ -2624,30 +2945,6 @@ mod tests {
     }
 
     #[test]
-    fn a_line_rectangle_is_placeable() {
-        let line = Rect {
-            monitor: 0,
-            x: 10.0,
-            y: 10.0,
-            width: 200.0,
-            height: 0.0,
-        };
-        assert!(placeable(&line));
-    }
-
-    #[test]
-    fn a_point_rectangle_is_not_placeable() {
-        let point = Rect {
-            monitor: 0,
-            x: 10.0,
-            y: 10.0,
-            width: 0.5,
-            height: 0.5,
-        };
-        assert!(!placeable(&point));
-    }
-
-    #[test]
     fn colour_notations_stack_hex_rgb_then_hsl() {
         let text = notations(&Sample::from_rgb(230, 25, 94));
         let lines: Vec<&str> = text.lines().collect();
@@ -2814,7 +3111,11 @@ mod tests {
     fn while_a_guide_is_placed_a_press_acts_on_the_guide_in_every_mode() {
         for mode in Mode::ALL {
             let state = placing_guide(mode);
-            assert_eq!(press_target(&state, false), PressTarget::Guide, "{mode:?}");
+            assert_eq!(
+                press_target(&state, false, at(10.0, 10.0)),
+                PressTarget::Guide,
+                "{mode:?}"
+            );
         }
     }
 
@@ -2824,7 +3125,10 @@ mod tests {
         state.pointer = Some(at(10.0, 10.0));
         state.guide.as_mut().unwrap().at = state.pointer;
         state.place_guide(0);
-        assert_eq!(press_target(&state, false), PressTarget::Drag);
+        assert_eq!(
+            press_target(&state, false, at(10.0, 10.0)),
+            PressTarget::Drag
+        );
     }
 
     /// `state` with every step Esc can take after cancelling the guide, all
@@ -3080,16 +3384,57 @@ mod tests {
     }
 
     #[test]
-    fn a_left_press_in_the_edit_mode_targets_nothing() {
+    fn a_left_press_in_the_edit_mode_off_every_annotation_targets_nothing() {
         for mode in Mode::ALL {
             let state = editing_in(mode);
             let editing = edit_mode(&state, false, false);
             assert_eq!(
-                press_target(&state, editing),
+                press_target(&state, editing, at(100.0, 100.0)),
                 PressTarget::Nothing,
                 "{mode:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_left_press_in_the_edit_mode_on_a_grip_targets_a_move_in_every_mode() {
+        for mode in Mode::ALL {
+            // On the guide at x = 400.
+            let state = editing_in(mode);
+            let editing = edit_mode(&state, false, false);
+            assert_eq!(
+                press_target(&state, editing, at(403.0, 100.0)),
+                PressTarget::Move,
+                "{mode:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_left_press_in_the_edit_mode_on_a_distance_connector_targets_nothing() {
+        let mut state = editing_in(Mode::Crosshair);
+        state.add_annotation(placed_distance((100.0, 100.0), (300.0, 100.0)));
+        let editing = edit_mode(&state, false, false);
+        assert_eq!(
+            press_target(&state, editing, at(200.0, 102.0)),
+            PressTarget::Nothing
+        );
+        assert_eq!(
+            press_target(&state, editing, at(300.0, 102.0)),
+            PressTarget::Move,
+            "on its end B"
+        );
+    }
+
+    #[test]
+    fn a_left_press_outside_the_edit_mode_on_a_grip_places_as_usual() {
+        let mut state = editing_in(Mode::Crosshair);
+        state.release_edit_key();
+        let editing = edit_mode(&state, false, false);
+        assert_eq!(
+            press_target(&state, editing, at(403.0, 100.0)),
+            PressTarget::Click
+        );
     }
 
     /// A right press at (100, 100) on monitor 0, with no left press then.
@@ -3403,7 +3748,7 @@ mod tests {
     /// Which guide labels on monitor 0 show, in placement order, with no
     /// export region unless `region` says otherwise.
     fn labels_shown(annotations: &[Annotation], region: Option<Rect>) -> Vec<bool> {
-        placed_marks(annotations, 0, SCREEN, region, FONT, None)
+        placed_marks(annotations, 0, SCREEN, region, FONT, EditMarks::default())
             .iter()
             .map(|mark| !mark.text.is_empty())
             .collect()
@@ -3570,7 +3915,11 @@ mod tests {
             placed_guide(0, Orientation::Vertical, 800.0),
         ];
         let highlighted = |monitor, index| {
-            placed_marks(&annotations, monitor, SCREEN, None, FONT, Some(index))
+            let edit = EditMarks {
+                hot: Some((index, Grip::Line(Orientation::Vertical))),
+                ..EditMarks::default()
+            };
+            placed_marks(&annotations, monitor, SCREEN, None, FONT, edit)
                 .iter()
                 .map(|mark| mark.highlighted)
                 .collect::<Vec<_>>()
@@ -3583,7 +3932,434 @@ mod tests {
     #[test]
     fn with_no_highlight_no_mark_is_highlighted() {
         let annotations = [placed_guide(0, Orientation::Vertical, 100.0)];
-        let marks = placed_marks(&annotations, 0, SCREEN, None, FONT, None);
+        let marks = placed_marks(&annotations, 0, SCREEN, None, FONT, EditMarks::default());
         assert!(marks.iter().all(|mark| !mark.highlighted));
+    }
+
+    // ---- moving annotations ---------------------------------------------
+
+    fn placed_distance(a: (f32, f32), b: (f32, f32)) -> Annotation {
+        Annotation {
+            at: at(a.0, a.1),
+            kind: AnnotationKind::Distance {
+                to_x: b.0,
+                to_y: b.1,
+                measured_to: MeasuredTo::EdgesAndGuides,
+            },
+        }
+    }
+
+    /// A 100 x 50 rectangle at (100, 100) on `monitor`.
+    fn placed_rect(monitor: usize) -> Annotation {
+        Annotation {
+            at: Point {
+                monitor,
+                x: 100.0,
+                y: 100.0,
+            },
+            kind: AnnotationKind::Rect {
+                width: 100.0,
+                height: 50.0,
+                mode: Mode::RectDrag,
+                measured_to: MeasuredTo::EdgesAndGuides,
+            },
+        }
+    }
+
+    /// [`editing_in`] the crosshair mode, with the rectangle of
+    /// [`placed_rect`] placed after the guide at x = 400, and the pointer
+    /// at `(x, y)` on monitor 0.
+    fn editing_with_rect(x: f32, y: f32) -> RulerState {
+        let mut state = editing_in(Mode::Crosshair);
+        state.add_annotation(placed_rect(0));
+        state.pointer = Some(at(x, y));
+        state
+    }
+
+    /// `state` moving the rectangle's left side, pressed at (101, 125).
+    fn moving_left_side(mut state: RulerState) -> RulerState {
+        assert!(state.start_move(at(101.0, 125.0)));
+        state
+    }
+
+    #[test]
+    fn a_vertical_side_or_guide_shows_a_left_right_pointer() {
+        for grip in [
+            Grip::Side(Side::Left),
+            Grip::Side(Side::Right),
+            Grip::Line(Orientation::Vertical),
+        ] {
+            assert_eq!(pointer_shape(grip), PointerShape::Ew, "{grip:?}");
+        }
+    }
+
+    #[test]
+    fn a_horizontal_side_or_guide_shows_an_up_down_pointer() {
+        for grip in [
+            Grip::Side(Side::Top),
+            Grip::Side(Side::Bottom),
+            Grip::Line(Orientation::Horizontal),
+        ] {
+            assert_eq!(pointer_shape(grip), PointerShape::Ns, "{grip:?}");
+        }
+    }
+
+    #[test]
+    fn each_corner_shows_the_diagonal_through_it() {
+        assert_eq!(
+            pointer_shape(Grip::Corner(Corner::TopLeft)),
+            PointerShape::Nwse
+        );
+        assert_eq!(
+            pointer_shape(Grip::Corner(Corner::BottomRight)),
+            PointerShape::Nwse
+        );
+        assert_eq!(
+            pointer_shape(Grip::Corner(Corner::TopRight)),
+            PointerShape::Nesw
+        );
+        assert_eq!(
+            pointer_shape(Grip::Corner(Corner::BottomLeft)),
+            PointerShape::Nesw
+        );
+    }
+
+    #[test]
+    fn a_point_or_a_distance_end_shows_the_move_pointer() {
+        for grip in [Grip::Point, Grip::End(End::A), Grip::End(End::B)] {
+            assert_eq!(pointer_shape(grip), PointerShape::Move, "{grip:?}");
+        }
+    }
+
+    #[test]
+    fn a_distance_connector_keeps_the_arrow_as_it_moves_nothing() {
+        assert_eq!(pointer_shape(Grip::Connector), PointerShape::Arrow);
+    }
+
+    #[test]
+    fn a_guide_line_and_a_distance_connector_have_no_handle() {
+        assert_eq!(handle(Grip::Line(Orientation::Vertical)), Handle::None);
+        assert_eq!(handle(Grip::Connector), Handle::None);
+        assert_eq!(handle(Grip::Side(Side::Top)), Handle::Top);
+        assert_eq!(handle(Grip::Corner(Corner::BottomLeft)), Handle::BottomLeft);
+    }
+
+    #[test]
+    fn outside_the_edit_mode_nothing_is_marked() {
+        let mut state = editing_with_rect(101.0, 125.0);
+        state.release_edit_key();
+        let editing = edit_mode(&state, false, false);
+        let marks = edit_marks(&state, editing, Some(0), false);
+        assert_eq!(marks, EditMarks::default());
+        assert_eq!(marks.pointer_shape_on(0), PointerShape::Arrow);
+    }
+
+    #[test]
+    fn in_the_edit_mode_the_part_under_the_pointer_is_hot_on_the_hovered_monitor() {
+        let state = editing_with_rect(101.0, 125.0);
+        let marks = edit_marks(&state, edit_mode(&state, false, false), Some(0), false);
+        assert_eq!(marks.handles_on, Some(0));
+        assert_eq!(marks.hot, Some((1, Grip::Side(Side::Left))));
+        assert_eq!(marks.pointer_shape_on(0), PointerShape::Ew);
+        assert_eq!(marks.pointer_shape_on(1), PointerShape::Arrow);
+    }
+
+    #[test]
+    fn in_the_edit_mode_off_every_annotation_only_the_handles_show() {
+        let state = editing_with_rect(150.0, 125.0);
+        let marks = edit_marks(&state, edit_mode(&state, false, false), Some(0), false);
+        assert_eq!(marks.handles_on, Some(0));
+        assert_eq!(marks.hot, None);
+        assert_eq!(marks.pointer_shape_on(0), PointerShape::Arrow);
+    }
+
+    #[test]
+    fn with_the_pointer_off_every_window_nothing_is_hot() {
+        // The pointer left the window at (101, 125), over the left side.
+        let state = editing_with_rect(101.0, 125.0);
+        let marks = edit_marks(&state, edit_mode(&state, false, false), None, false);
+        assert_eq!(marks, EditMarks::default());
+    }
+
+    #[test]
+    fn making_the_export_image_shows_no_handles() {
+        let state = editing_with_rect(101.0, 125.0);
+        let marks = edit_marks(&state, edit_mode(&state, false, true), Some(0), false);
+        assert_eq!(marks, EditMarks::default());
+    }
+
+    #[test]
+    fn during_a_move_the_moved_part_stays_hot_once_ctrl_is_released() {
+        let mut state = moving_left_side(editing_with_rect(101.0, 125.0));
+        state.release_edit_key();
+        // The press is in progress, which keeps the edit mode off.
+        let marks = edit_marks(&state, edit_mode(&state, true, false), None, false);
+        assert_eq!(marks.handles_on, Some(0));
+        assert_eq!(marks.hot, Some((1, Grip::Side(Side::Left))));
+        assert_eq!(marks.pointer_shape_on(0), PointerShape::Ew);
+    }
+
+    #[test]
+    fn during_a_move_the_hot_part_follows_the_rectangle_turning_over() {
+        let mut state = moving_left_side(editing_with_rect(101.0, 125.0));
+        let turned = Annotation {
+            at: at(200.0, 100.0),
+            kind: AnnotationKind::Rect {
+                width: 50.0,
+                height: 50.0,
+                mode: Mode::RectDrag,
+                measured_to: MeasuredTo::EdgesAndGuides,
+            },
+        };
+        state.move_to(turned, Grip::Side(Side::Right));
+        let marks = edit_marks(&state, false, Some(0), false);
+        assert_eq!(marks.hot, Some((1, Grip::Side(Side::Right))));
+    }
+
+    #[test]
+    fn the_hovered_monitors_annotations_show_handles_but_guides() {
+        let annotations = [
+            placed_guide(0, Orientation::Vertical, 400.0),
+            placed_rect(0),
+        ];
+        let edit = EditMarks {
+            handles_on: Some(0),
+            ..EditMarks::default()
+        };
+        let marks = placed_marks(&annotations, 0, SCREEN, None, FONT, edit);
+        let handles: Vec<bool> = marks.iter().map(|mark| mark.handles).collect();
+        assert_eq!(handles, vec![false, true]);
+        let other = placed_marks(&[placed_rect(1)], 1, SCREEN, None, FONT, edit);
+        assert!(!other[0].handles, "another monitor's");
+    }
+
+    #[test]
+    fn the_hot_annotation_is_highlighted_with_its_hot_handle_filled() {
+        let annotations = [placed_rect(0), placed_rect(0)];
+        let edit = EditMarks {
+            handles_on: Some(0),
+            hot: Some((1, Grip::Corner(Corner::TopRight))),
+            hot_on: Some(0),
+        };
+        let marks = placed_marks(&annotations, 0, SCREEN, None, FONT, edit);
+        assert_eq!(
+            marks
+                .iter()
+                .map(|mark| (mark.highlighted, mark.hot_handle))
+                .collect::<Vec<_>>(),
+            vec![(false, Handle::None), (true, Handle::TopRight)]
+        );
+    }
+
+    #[test]
+    fn a_move_does_not_follow_the_pointer_within_a_clicks_reach() {
+        let state = moving_left_side(editing_with_rect(101.0, 125.0));
+        let moving = state.moving().unwrap();
+        let press = Some((101.0, 125.0));
+        assert!(!move_follows(moving, press, at(103.0, 127.0)));
+        assert!(move_follows(moving, press, at(106.0, 125.0)));
+    }
+
+    #[test]
+    fn a_move_that_travelled_follows_the_pointer_back_to_its_press() {
+        let mut state = moving_left_side(editing_with_rect(101.0, 125.0));
+        let annotation = state.annotations[1].clone();
+        state.move_to(annotation, Grip::Side(Side::Left));
+        let moving = state.moving().unwrap();
+        assert!(move_follows(moving, Some((101.0, 125.0)), at(101.0, 125.0)));
+    }
+
+    #[test]
+    fn a_move_does_not_follow_the_pointer_onto_another_monitor() {
+        let state = moving_left_side(editing_with_rect(101.0, 125.0));
+        let moving = state.moving().unwrap();
+        let elsewhere = Point {
+            monitor: 1,
+            x: 300.0,
+            y: 300.0,
+        };
+        assert!(!move_follows(moving, Some((101.0, 125.0)), elsewhere));
+    }
+
+    #[test]
+    fn esc_cancels_a_move_before_any_other_step() {
+        let mut state = moving_left_side(editing_with_rect(101.0, 125.0));
+        state.drag.has_selection = true;
+        assert_eq!(escape_step(&state), EscapeStep::CancelMove);
+        state.cancel_move();
+        assert_eq!(escape_step(&state), EscapeStep::DropSelection);
+    }
+
+    #[test]
+    fn during_a_move_the_live_measurement_stays_hidden_once_ctrl_is_released() {
+        let mut state = moving_left_side(editing_with_rect(101.0, 125.0));
+        state.release_edit_key();
+        let editing = edit_mode(&state, true, false);
+        assert_eq!(live_layer(&state, editing), LiveLayer::Move(MOVE_HINT));
+    }
+
+    #[test]
+    fn with_shift_a_moved_rectangle_hints_at_guides_only() {
+        let mut state = moving_left_side(editing_with_rect(101.0, 125.0));
+        state.hold_guides_only();
+        assert_eq!(live_layer(&state, false), LiveLayer::Move(GUIDES_ONLY_HINT));
+    }
+
+    #[test]
+    fn with_shift_a_moved_guide_keeps_the_move_hint_as_it_snaps_to_edges() {
+        let mut state = editing_with_rect(401.0, 300.0);
+        assert!(state.start_move(at(401.0, 300.0)));
+        state.hold_guides_only();
+        assert_eq!(live_layer(&state, false), LiveLayer::Move(MOVE_HINT));
+    }
+
+    #[test]
+    fn the_session_help_says_ctrl_and_a_drag_move_a_handle() {
+        let session = help_lines(Mode::Crosshair, true);
+        assert!(
+            session
+                .iter()
+                .any(|l| names_key(l, "Ctrl") && l.contains("drag") && l.contains("move")),
+            "{session:?}"
+        );
+    }
+
+    #[test]
+    fn the_edit_hint_says_a_drag_moves_and_a_right_click_removes() {
+        assert!(names_key(EDIT_HINT, "Ctrl"));
+        assert!(EDIT_HINT.contains("drag a handle or a guide to move it"));
+        assert!(EDIT_HINT.contains("right-click removes"));
+    }
+
+    #[test]
+    fn z_during_a_move_only_cancels_it() {
+        let mut state = moving_left_side(editing_with_rect(101.0, 125.0));
+        state.set_distance_anchor(Some(at(5.0, 5.0)));
+        assert_eq!(undo_step(&state, false), UndoStep::CancelMove);
+        assert_eq!(undo_step(&state, true), UndoStep::CancelMove, "redo too");
+        state.cancel_move();
+        assert_eq!(undo_step(&state, false), UndoStep::DropAnchor);
+        assert_eq!(undo_step(&state, true), UndoStep::Redo);
+    }
+
+    #[test]
+    fn with_no_move_or_half_placed_distance_z_undoes() {
+        let state = editing_with_rect(101.0, 125.0);
+        assert_eq!(undo_step(&state, false), UndoStep::Undo);
+    }
+
+    #[test]
+    fn ctrl_c_during_a_move_copies_nothing() {
+        let mut state = moving_left_side(editing_with_rect(101.0, 125.0));
+        assert_eq!(copy_step(&state), CopyStep::Ignore);
+        state.cancel_move();
+        assert_eq!(copy_step(&state), CopyStep::Annotations);
+    }
+
+    #[test]
+    fn ctrl_c_in_quick_mode_copies_the_measurement() {
+        let state = RulerState::new(85.0, false);
+        assert_eq!(copy_step(&state), CopyStep::Measurement);
+    }
+
+    #[test]
+    fn during_a_move_the_pointer_on_another_monitor_is_ignored() {
+        let state = moving_left_side(editing_with_rect(101.0, 125.0));
+        assert!(held_elsewhere(&state, 1));
+        assert!(!held_elsewhere(&state, 0));
+    }
+
+    #[test]
+    fn with_nothing_held_the_pointer_is_followed_on_every_monitor() {
+        let state = editing_with_rect(101.0, 125.0);
+        assert!(!held_elsewhere(&state, 1));
+    }
+
+    #[test]
+    fn each_pointer_shape_sets_the_matching_window_cursor() {
+        assert_eq!(cursor_icon(PointerShape::Arrow), CursorIcon::Default);
+        assert_eq!(cursor_icon(PointerShape::Move), CursorIcon::Move);
+        assert_eq!(cursor_icon(PointerShape::Ew), CursorIcon::EwResize);
+        assert_eq!(cursor_icon(PointerShape::Ns), CursorIcon::NsResize);
+        assert_eq!(cursor_icon(PointerShape::Nwse), CursorIcon::NwseResize);
+        assert_eq!(cursor_icon(PointerShape::Nesw), CursorIcon::NeswResize);
+    }
+
+    /// A 2x capture, 20 logical px square, with no edge map yet.
+    fn blank_surface() -> Surface {
+        Surface::new(
+            0,
+            ruler_core::geometry::MonitorGeometry {
+                name: "TEST".to_string(),
+                position: (0, 0),
+                size: (40, 40),
+                scale: 2.0,
+                is_primary: true,
+            },
+            RgbaImage::new(40, 40),
+        )
+    }
+
+    #[test]
+    fn a_move_in_the_colour_mode_measures_to_guides_only_with_shift() {
+        // A crosshair, whose rays measure to guides only, which need no
+        // edge map: the colour mode itself measures to edges.
+        let mut state = RulerState::new(85.0, false);
+        state.set_session(true);
+        state.set_mode(Mode::ColorPicker);
+        state.add_annotation(Annotation {
+            at: at(5.0, 5.0),
+            kind: AnnotationKind::Crosshair {
+                north: 0.0,
+                south: 20.0,
+                west: 0.0,
+                east: 20.0,
+                measured_to: MeasuredTo::EdgesAndGuides,
+            },
+        });
+        state.press_edit_key();
+        assert!(state.start_move(at(5.0, 5.0)));
+        state.hold_guides_only();
+        let moved = moved_by_pointer(
+            &state,
+            &blank_surface(),
+            &mut KernelCache::new(),
+            Some((5.0, 5.0)),
+            at(12.0, 6.0),
+        );
+        let (annotation, _) = moved.expect("measured to guides only");
+        assert_eq!(
+            annotation.kind,
+            AnnotationKind::Crosshair {
+                north: 0.0,
+                south: 20.0,
+                west: 0.0,
+                east: 20.0,
+                measured_to: MeasuredTo::GuidesOnly,
+            }
+        );
+        assert_eq!((annotation.at.x, annotation.at.y), (12.0, 6.0));
+    }
+
+    #[test]
+    fn a_move_within_a_clicks_reach_moves_nothing_yet() {
+        let state = moving_left_side(editing_with_rect(101.0, 125.0));
+        let moved = moved_by_pointer(
+            &state,
+            &blank_surface(),
+            &mut KernelCache::new(),
+            Some((101.0, 125.0)),
+            at(103.0, 125.0),
+        );
+        assert_eq!(moved, None);
+    }
+
+    #[test]
+    fn over_the_panel_nothing_is_hot() {
+        let state = editing_with_rect(101.0, 125.0);
+        let marks = edit_marks(&state, edit_mode(&state, false, false), Some(0), true);
+        assert_eq!(marks.handles_on, Some(0), "the handles still show");
+        assert_eq!(marks.hot, None);
+        assert_eq!(marks.pointer_shape_on(0), PointerShape::Arrow);
     }
 }

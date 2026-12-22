@@ -21,6 +21,28 @@ export struct Rays {
 // annotations.
 export enum MarkKind { crosshair, rect, color, distance, guide, bracket }
 
+// One of an annotation's handles in the edit mode: on a crosshair's or a
+// colour sample's point, at a distance's end A or B, or at a rectangle's
+// corner or the middle of its side. `none` is no handle.
+export enum Handle {
+    none,
+    point,
+    a,
+    b,
+    top-left,
+    top,
+    top-right,
+    right,
+    bottom-right,
+    bottom,
+    bottom-left,
+    left,
+}
+
+// The pointer's shape over the canvas, which the Rust side picks: the
+// default arrow, or which way the part under it moves in the edit mode.
+export enum PointerShape { arrow, move, ew, ns, nwse, nesw }
+
 // One placed session annotation, flattened for Slint. `kind` picks which of
 // the fields apply: `crosshair` uses rays from x, y; `rect` uses x, y, width
 // and height; `color` uses radius and swatch at x, y, and `text` is its
@@ -33,11 +55,15 @@ export enum MarkKind { crosshair, rect, color, distance, guide, bracket }
 // The Rust side lays out the labels of guides and brackets. `text` and the
 // chip fields place the measurement chip, except for `color`, which shows its
 // bubble instead, and `guide` and `bracket`, which place their own.
-// `highlighted` marks the annotation a right-click would remove, in the edit
-// mode; the Rust side picks it.
+// `highlighted` marks the annotation a right-click would remove and a drag
+// would move, in the edit mode, `handles` shows its handles there, and
+// `hot-handle` is the handle under the pointer, drawn filled; the Rust side
+// picks them.
 export struct AnnotationMark {
     kind: MarkKind,
     highlighted: bool,
+    handles: bool,
+    hot-handle: Handle,
     vertical: bool,
     x: length,
     y: length,
@@ -795,6 +821,95 @@ component Highlight {
     }
 }
 
+// One handle: a small square centred on cx, cy, filled when `hot`.
+component HandleSquare inherits Rectangle {
+    in property <length> cx;
+    in property <length> cy;
+    in property <bool> hot;
+
+    x: root.cx - Theme.handle-size / 2;
+    y: root.cy - Theme.handle-size / 2;
+    width: Theme.handle-size;
+    height: Theme.handle-size;
+    background: root.hot ? Theme.handle : Theme.handle-face;
+    border-width: 1px;
+    border-color: root.hot ? Theme.handle-face : Theme.handle;
+}
+
+// The edit mode's handles of an annotation, at the mark's own corners and
+// ends: a rectangle's corners and the middle of its sides, which only marks
+// a side grabbed anywhere along it; a distance's ends; a crosshair's or a
+// colour sample's point. A guide has none: its highlight band shows it. The
+// one under the pointer, `mark.hot-handle`, is filled. Sized to the canvas.
+component Handles {
+    in property <AnnotationMark> mark;
+
+    // The middles of the mark's 1 px lines and points.
+    property <length> left: root.mark.x + 0.5px;
+    property <length> top: root.mark.y + 0.5px;
+    property <length> right: root.mark.x + max(1px, root.mark.width) - 0.5px;
+    property <length> bottom: root.mark.y + max(1px, root.mark.height) - 0.5px;
+    property <length> middle-x: (root.left + root.right) / 2;
+    property <length> middle-y: (root.top + root.bottom) / 2;
+    property <bool> rect: root.mark.kind == MarkKind.rect;
+
+    if root.rect: HandleSquare {
+        cx: root.left;
+        cy: root.top;
+        hot: root.mark.hot-handle == Handle.top-left;
+    }
+    if root.rect: HandleSquare {
+        cx: root.middle-x;
+        cy: root.top;
+        hot: root.mark.hot-handle == Handle.top;
+    }
+    if root.rect: HandleSquare {
+        cx: root.right;
+        cy: root.top;
+        hot: root.mark.hot-handle == Handle.top-right;
+    }
+    if root.rect: HandleSquare {
+        cx: root.right;
+        cy: root.middle-y;
+        hot: root.mark.hot-handle == Handle.right;
+    }
+    if root.rect: HandleSquare {
+        cx: root.right;
+        cy: root.bottom;
+        hot: root.mark.hot-handle == Handle.bottom-right;
+    }
+    if root.rect: HandleSquare {
+        cx: root.middle-x;
+        cy: root.bottom;
+        hot: root.mark.hot-handle == Handle.bottom;
+    }
+    if root.rect: HandleSquare {
+        cx: root.left;
+        cy: root.bottom;
+        hot: root.mark.hot-handle == Handle.bottom-left;
+    }
+    if root.rect: HandleSquare {
+        cx: root.left;
+        cy: root.middle-y;
+        hot: root.mark.hot-handle == Handle.left;
+    }
+    if root.mark.kind == MarkKind.distance: HandleSquare {
+        cx: root.left;
+        cy: root.top;
+        hot: root.mark.hot-handle == Handle.a;
+    }
+    if root.mark.kind == MarkKind.distance: HandleSquare {
+        cx: root.mark.bx + 0.5px;
+        cy: root.mark.by + 0.5px;
+        hot: root.mark.hot-handle == Handle.b;
+    }
+    if root.mark.kind == MarkKind.crosshair || root.mark.kind == MarkKind.color: HandleSquare {
+        cx: root.left;
+        cy: root.top;
+        hot: root.mark.hot-handle == Handle.point;
+    }
+}
+
 // One placed annotation, drawn like the live mark it was placed from.
 component Annotation {
     in property <AnnotationMark> mark;
@@ -876,6 +991,13 @@ component Annotation {
         offset-y: root.mark.chip-offset-y;
         canvas-width: root.width;
         canvas-height: root.height;
+    }
+
+    // Over the chip, which can sit on a small rectangle's side.
+    if root.mark.handles: Handles {
+        width: 100%;
+        height: 100%;
+        mark: root.mark;
     }
 }
 
@@ -977,6 +1099,25 @@ export component Overlay inherits Window {
     // Set while the image export takes its snapshot: only the screenshot and
     // the placed annotations are drawn.
     in property <bool> snapshot;
+    // The pointer's shape over the canvas: which way the part under it
+    // moves, in the edit mode.
+    in property <PointerShape> pointer-shape;
+    // Whether the pointer is over the measurement panel or the session
+    // controls. Their buttons take the pointer's events there, so the
+    // canvas's last pointer position is stale, and the cursor is the
+    // buttons': the edit mode marks nothing hot. The canvas still tracks the
+    // pointer over its children, as for the help's fade.
+    out property <bool> pointer-over-chrome: canvas.has-hover && root.show-chrome
+        && ((canvas.mouse-x >= panel.x && canvas.mouse-x < panel.x + panel.width
+                && canvas.mouse-y >= panel.y && canvas.mouse-y < panel.y + panel.height)
+            || (canvas.mouse-x >= session-controls.x
+                && canvas.mouse-x < session-controls.x + session-controls.width
+                && canvas.mouse-y >= session-controls.y
+                && canvas.mouse-y < session-controls.y + session-controls.height));
+    callback pointer-over-chrome-changed();
+    changed pointer-over-chrome => {
+        root.pointer-over-chrome-changed();
+    }
 
     // Chrome, only on the monitor the pointer is on.
     in property <bool> show-chrome;
@@ -1054,6 +1195,12 @@ export component Overlay inherits Window {
         }
 
         canvas := TouchArea {
+            mouse-cursor: root.pointer-shape == PointerShape.move ? MouseCursor.move
+                : root.pointer-shape == PointerShape.ew ? MouseCursor.ew-resize
+                : root.pointer-shape == PointerShape.ns ? MouseCursor.ns-resize
+                : root.pointer-shape == PointerShape.nwse ? MouseCursor.nwse-resize
+                : root.pointer-shape == PointerShape.nesw ? MouseCursor.nesw-resize
+                : MouseCursor.default;
             pointer-event(event) => {
                 if (event.kind == PointerEventKind.move) {
                     root.pointer-moved(self.mouse-x, self.mouse-y);
@@ -1248,7 +1395,7 @@ export component Overlay inherits Window {
                 // Session controls in the top-left corner, apart from the
                 // measurement panel: SESSION, then MD and IMG while a session is
                 // on.
-                Rectangle {
+                session-controls := Rectangle {
                     visible: root.show-chrome;
                     x: 14px;
                     y: 14px;

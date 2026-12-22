@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use crate::color::Sample;
 use crate::geometry::{Point, Rect};
-use crate::hit;
+use crate::hit::{self, Grip};
 
 /// How long a discard's key or button must be held to confirm it.
 const HOLD_TO_CONFIRM: Duration = Duration::from_millis(1000);
@@ -294,7 +294,7 @@ impl Orientation {
     }
 
     /// `point` moved across a guide of this orientation, to `position`.
-    fn moved_to(self, point: Point, position: f32) -> Point {
+    pub(crate) fn moved_to(self, point: Point, position: f32) -> Point {
         match self {
             Orientation::Vertical => Point {
                 x: position,
@@ -461,7 +461,7 @@ impl AnnotationKind {
 
     /// What it was measured to. A colour and a guide measure to nothing, so
     /// they have the default, which their Markdown line does not mention.
-    fn measured_to(&self) -> MeasuredTo {
+    pub(crate) fn measured_to(&self) -> MeasuredTo {
         match self {
             AnnotationKind::Crosshair { measured_to, .. }
             | AnnotationKind::Rect { measured_to, .. }
@@ -500,6 +500,21 @@ impl Annotation {
 }
 
 impl Annotation {
+    /// Whether it is worth keeping as an annotation: a rectangle only when
+    /// it is [`placeable`], any other kind always.
+    fn placeable(&self) -> bool {
+        match self.kind {
+            AnnotationKind::Rect { width, height, .. } => placeable(&Rect {
+                monitor: self.at.monitor,
+                x: self.at.x,
+                y: self.at.y,
+                width,
+                height,
+            }),
+            _ => true,
+        }
+    }
+
     /// The measurement string shown next to the annotation and copied out.
     pub fn measurement_text(&self) -> String {
         match &self.kind {
@@ -539,6 +554,13 @@ enum Edit {
         index: usize,
         annotation: Annotation,
     },
+    /// The annotation at `index` was moved, from `before` to `after`. It
+    /// keeps its place in the list.
+    Move {
+        index: usize,
+        before: Annotation,
+        after: Annotation,
+    },
 }
 
 impl Edit {
@@ -547,6 +569,7 @@ impl Edit {
         match self {
             Edit::Add { index, annotation } => insert(annotations, *index, annotation),
             Edit::Remove { index, .. } => remove(annotations, *index),
+            Edit::Move { index, after, .. } => replace(annotations, *index, after),
         }
     }
 
@@ -555,6 +578,7 @@ impl Edit {
         match self {
             Edit::Add { index, .. } => remove(annotations, *index),
             Edit::Remove { index, annotation } => insert(annotations, *index, annotation),
+            Edit::Move { index, before, .. } => replace(annotations, *index, before),
         }
     }
 }
@@ -571,6 +595,40 @@ fn remove(annotations: &mut Vec<Annotation>, index: usize) {
     if index < annotations.len() {
         annotations.remove(index);
     }
+}
+
+/// Puts a copy of `annotation` in place of the one at `index`, if there is
+/// one; see [`insert`].
+fn replace(annotations: &mut [Annotation], index: usize, annotation: &Annotation) {
+    if let Some(slot) = annotations.get_mut(index) {
+        *slot = annotation.clone();
+    }
+}
+
+/// A placed annotation being moved by a drag in the edit mode, from the
+/// press until the release, Esc or anything else that ends it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Moving {
+    /// Where the annotation is in the list. It keeps its place.
+    pub index: usize,
+    /// The part grabbed, on `before`.
+    pub grip: Grip,
+    /// The part under the pointer now, on the annotation as it is drawn:
+    /// `grip`, or the opposite side or corner of a rectangle turned over.
+    pub grip_now: Grip,
+    /// The annotation as it was at the press: what a cancelled move
+    /// restores, and what the move is measured from.
+    pub before: Annotation,
+    /// Whether the pointer has travelled since the press, which makes the
+    /// release a move rather than a click.
+    pub travelled: bool,
+}
+
+/// Whether a rectangle is worth placing as an annotation: anything but a
+/// point. A line, under a pixel on one side only, still measures its length.
+/// A move that would leave less is put back ([`RulerState::finish_move`]).
+pub fn placeable(rect: &Rect) -> bool {
+    rect.width >= 1.0 || rect.height >= 1.0
 }
 
 /// Formats a width/height pair the way the measurement label shows it.
@@ -860,12 +918,15 @@ pub struct RulerState {
     pub session: bool,
     /// The placed annotations, in the order they were placed. Changed only
     /// through edits, which [`Self::undo`] and [`Self::redo`] walk, and
-    /// cleared with them when the session ends.
+    /// cleared with them when the session ends; and by a move in progress,
+    /// which ends in one edit or puts the annotation back.
     pub annotations: Vec<Annotation>,
     /// The edits made, the latest last, and those undone, the latest undone
     /// last.
     undo_stack: Vec<Edit>,
     redo_stack: Vec<Edit>,
+    /// The annotation being moved, if any: see [`Self::start_move`].
+    moving: Option<Moving>,
 
     /// Cursor position, absent until the pointer first enters a window.
     pub pointer: Option<Point>,
@@ -935,6 +996,7 @@ impl RulerState {
             annotations: Vec::new(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            moving: None,
             pointer: None,
             active_monitor: 0,
             snapped: None,
@@ -1084,19 +1146,124 @@ impl RulerState {
         hit::topmost_hit(&self.annotations, point)
     }
 
+    /// [`Self::hit_annotation`], with the part of it `point` hits: what a
+    /// drag there in the edit mode moves.
+    pub fn grip_at(&self, point: Point) -> Option<(usize, Grip)> {
+        hit::topmost_grip(&self.annotations, point)
+    }
+
+    // --------------------------------------------------------------- moves
+
+    /// A left press at `point` in the edit mode: starts moving the part of
+    /// the annotation it grabs ([`Self::grip_at`]). Ignored, returning false,
+    /// outside [`Self::can_edit`], on no annotation, or on a part that moves
+    /// nothing, a distance's connector.
+    pub fn start_move(&mut self, point: Point) -> bool {
+        if !self.can_edit() {
+            return false;
+        }
+        let Some((index, grip)) = self.grip_at(point).filter(|(_, grip)| grip.moves()) else {
+            return false;
+        };
+        self.moving = Some(Moving {
+            index,
+            grip,
+            grip_now: grip,
+            before: self.annotations[index].clone(),
+            travelled: false,
+        });
+        true
+    }
+
+    /// The move in progress, if any.
+    pub fn moving(&self) -> Option<&Moving> {
+        self.moving.as_ref()
+    }
+
+    /// Draws the annotation being moved as `annotation`, with `grip_now`
+    /// the part under the pointer on it, until the move ends. The pointer
+    /// has travelled from then on. Ignored when no move is in progress, and
+    /// for an annotation on another monitor: the moved part stays on its
+    /// own.
+    pub fn move_to(&mut self, annotation: Annotation, grip_now: Grip) {
+        let Some(moving) = &mut self.moving else {
+            return;
+        };
+        if annotation.at.monitor != moving.before.at.monitor {
+            return;
+        }
+        moving.grip_now = grip_now;
+        moving.travelled = true;
+        replace(&mut self.annotations, moving.index, &annotation);
+    }
+
+    /// The left button came up on a move: records it as one edit, which
+    /// undo takes back, when the pointer travelled and the annotation
+    /// changed. A press and release without travel changes nothing. Nor does
+    /// a rectangle left without area, not [`placeable`]: it is put back, and
+    /// says so. Returns whether an edit was recorded.
+    pub fn finish_move(&mut self) -> bool {
+        let Some(moving) = self.moving.take() else {
+            return false;
+        };
+        let after = self.annotations.get(moving.index).cloned();
+        let too_small = after.as_ref().is_some_and(|after| !after.placeable());
+        if too_small {
+            self.show_feedback("Rectangle too small — put back");
+        }
+        let changed = |after: &Annotation| moving.travelled && *after != moving.before;
+        match after.filter(|after| changed(after) && !too_small) {
+            Some(after) => {
+                self.edit(Edit::Move {
+                    index: moving.index,
+                    before: moving.before,
+                    after,
+                });
+                true
+            }
+            None => {
+                replace(&mut self.annotations, moving.index, &moving.before);
+                false
+            }
+        }
+    }
+
+    /// Ends a move in progress without recording it, and puts the annotation
+    /// back as it was at the press: Esc, or anything that takes the press
+    /// over. Returns whether a move was in progress.
+    pub fn cancel_move(&mut self) -> bool {
+        let Some(moving) = self.moving.take() else {
+            return false;
+        };
+        replace(&mut self.annotations, moving.index, &moving.before);
+        true
+    }
+
+    /// What a move measures to: guides only while Shift is held, whatever
+    /// the current mode, as each annotation is measured as its own mode
+    /// measures it. Guides only is only ever on in a session.
+    pub fn move_measured_to(&self) -> MeasuredTo {
+        self.measure_to
+    }
+
     /// Makes `edit` as a new step of the history, which clears what was
-    /// undone: redoing it would replay edits made to another list.
+    /// undone: redoing it would replay edits made to another list. A move
+    /// in progress is cancelled first, so that the edit applies to the list
+    /// as the history knows it.
     fn edit(&mut self, edit: Edit) {
+        self.cancel_move();
         edit.apply(&mut self.annotations);
         self.undo_stack.push(edit);
         self.redo_stack.clear();
         self.edited();
     }
 
-    /// Undoes the last edit: takes a placed annotation away, or puts a
-    /// removed one back at its place. Returns false when there is nothing
-    /// to undo.
+    /// Undoes the last edit: takes a placed annotation away, puts a removed
+    /// one back at its place, or a moved one back where it was. Returns false
+    /// when there is nothing to undo. A move in progress is cancelled first,
+    /// as for a new edit.
     pub fn undo(&mut self) -> bool {
+        self.cancel_move();
         let Some(edit) = self.undo_stack.pop() else {
             return false;
         };
@@ -1107,8 +1274,9 @@ impl RulerState {
     }
 
     /// Redoes the last undone edit. Returns false when there is nothing to
-    /// redo.
+    /// redo. A move in progress is cancelled first, as for a new edit.
     pub fn redo(&mut self) -> bool {
+        self.cancel_move();
         let Some(edit) = self.redo_stack.pop() else {
             return false;
         };
@@ -1218,6 +1386,7 @@ impl RulerState {
         }
         self.session = enabled;
         if !enabled {
+            self.moving = None;
             self.annotations.clear();
             self.undo_stack.clear();
             self.redo_stack.clear();
@@ -1616,18 +1785,23 @@ impl RulerState {
 
     /// Whether the placed annotations can be edited now: in a session, with
     /// no guide being placed, no image export armed and no distance half
-    /// placed, as each of these takes the next click over. A half-placed
-    /// distance would also hide in the edit mode, and the first undo after a
-    /// removal would drop it instead of restoring the annotation.
+    /// placed, as each of these takes the next click over, and no move in
+    /// progress, which finishes first. A half-placed distance would also
+    /// hide in the edit mode, and the first undo after a removal would drop
+    /// it instead of restoring the annotation.
     pub fn can_edit(&self) -> bool {
-        self.session && self.guide.is_none() && !self.export_armed && self.distance_anchor.is_none()
+        self.session
+            && self.guide.is_none()
+            && !self.export_armed
+            && self.distance_anchor.is_none()
+            && self.moving.is_none()
     }
 
     /// Whether the edit mode is on: Ctrl or Cmd held while
-    /// [`Self::can_edit`]. It hides the live measurement and highlights the
-    /// annotation a right-click would remove. The shell also keeps it off
-    /// while a left press is in progress, which this state does not see in
-    /// every mode.
+    /// [`Self::can_edit`]. It hides the live measurement, shows the handles,
+    /// and highlights the annotation a right-click would remove and a drag
+    /// would move. The shell also keeps it off while a left press is in
+    /// progress, which this state does not see in every mode.
     pub fn editing(&self) -> bool {
         self.edit_key_held && self.can_edit()
     }
@@ -3767,5 +3941,293 @@ mod tests {
         assert!(!s.editing());
         s.toggle_export();
         assert!(s.editing());
+    }
+
+    // ---- moving annotations ---------------------------------------------
+
+    /// [`session_with_three`] in the edit mode: Ctrl held.
+    fn editing_three() -> RulerState {
+        let mut s = session_with_three();
+        s.press_edit_key();
+        s
+    }
+
+    /// The rectangle at x = 100 with its left side moved to x = `left`.
+    fn left_side_at(left: f32) -> Annotation {
+        Annotation::test_rect(left, 0.0, 150.0 - left, 50.0)
+    }
+
+    /// Moves the left side of the rectangle at x = 100 to x = 90 and
+    /// releases.
+    fn move_left_side(s: &mut RulerState) {
+        assert!(s.start_move(point(101.0, 25.0)));
+        s.move_to(left_side_at(90.0), Grip::Side(hit::Side::Left));
+        assert!(s.finish_move());
+    }
+
+    #[test]
+    fn a_press_on_a_grip_in_the_edit_mode_starts_a_move_of_that_part() {
+        let mut s = editing_three();
+        assert!(s.start_move(point(101.0, 25.0)));
+        let moving = s.moving().expect("a move");
+        assert_eq!(moving.index, 1);
+        assert_eq!(moving.grip, Grip::Side(hit::Side::Left));
+        assert!(!moving.travelled);
+    }
+
+    #[test]
+    fn a_press_on_nothing_starts_no_move() {
+        let mut s = editing_three();
+        assert!(!s.start_move(point(125.0, 25.0)));
+        assert!(s.moving().is_none());
+    }
+
+    #[test]
+    fn a_press_on_a_distance_connector_starts_no_move() {
+        let mut s = state();
+        s.set_session(true);
+        s.add_annotation(Annotation {
+            at: point(100.0, 100.0),
+            kind: AnnotationKind::Distance {
+                to_x: 300.0,
+                to_y: 100.0,
+                measured_to: MeasuredTo::EdgesAndGuides,
+            },
+        });
+        assert!(!s.start_move(point(200.0, 102.0)));
+        assert!(s.start_move(point(300.0, 102.0)), "on its end B");
+    }
+
+    #[test]
+    fn a_move_cannot_start_in_quick_mode() {
+        let mut s = state();
+        s.add_annotation(Annotation::test_rect(0.0, 0.0, 50.0, 50.0));
+        assert!(!s.start_move(point(0.0, 25.0)));
+    }
+
+    #[test]
+    fn a_move_draws_the_annotation_where_it_goes_at_its_own_index() {
+        let mut s = editing_three();
+        s.start_move(point(101.0, 25.0));
+        s.move_to(left_side_at(90.0), Grip::Side(hit::Side::Left));
+        assert_eq!(xs(&s), vec![0.0, 90.0, 200.0]);
+        assert!(s.moving().expect("still moving").travelled);
+    }
+
+    #[test]
+    fn a_move_onto_another_monitor_is_ignored() {
+        let mut s = editing_three();
+        s.start_move(point(101.0, 25.0));
+        let mut elsewhere = left_side_at(90.0);
+        elsewhere.at.monitor = 1;
+        s.move_to(elsewhere, Grip::Side(hit::Side::Left));
+        assert_eq!(xs(&s), vec![0.0, 100.0, 200.0]);
+        assert_eq!(s.annotations[1].at.monitor, 0);
+    }
+
+    #[test]
+    fn a_finished_move_is_one_edit_that_undo_takes_back() {
+        let mut s = editing_three();
+        move_left_side(&mut s);
+        assert!(s.moving().is_none());
+        assert!(s.undo());
+        assert_eq!(
+            s.annotations[1],
+            Annotation::test_rect(100.0, 0.0, 50.0, 50.0)
+        );
+        assert_eq!(xs(&s), vec![0.0, 100.0, 200.0], "the placements stay");
+    }
+
+    #[test]
+    fn redoing_a_move_moves_the_annotation_again() {
+        let mut s = editing_three();
+        move_left_side(&mut s);
+        s.undo();
+        assert!(s.redo());
+        assert_eq!(s.annotations[1], left_side_at(90.0));
+    }
+
+    #[test]
+    fn a_new_edit_after_an_undone_move_discards_the_redo() {
+        let mut s = editing_three();
+        move_left_side(&mut s);
+        s.undo();
+        s.add_annotation(Annotation::test_rect(300.0, 0.0, 50.0, 50.0));
+        assert!(!s.redo());
+        assert_eq!(xs(&s), vec![0.0, 100.0, 200.0, 300.0]);
+    }
+
+    #[test]
+    fn a_move_discards_the_redo() {
+        let mut s = editing_three();
+        s.undo();
+        move_left_side(&mut s);
+        assert!(!s.redo(), "the undone placement is gone for good");
+    }
+
+    #[test]
+    fn a_press_and_release_without_travel_records_no_edit() {
+        let mut s = editing_three();
+        assert!(s.start_move(point(101.0, 25.0)));
+        assert!(!s.finish_move());
+        assert!(s.moving().is_none());
+        assert_eq!(xs(&s), vec![0.0, 100.0, 200.0]);
+        // The last edit is still the third placement.
+        assert!(s.undo());
+        assert_eq!(xs(&s), vec![0.0, 100.0]);
+    }
+
+    #[test]
+    fn a_move_released_where_it_started_records_no_edit() {
+        let mut s = editing_three();
+        s.start_move(point(101.0, 25.0));
+        s.move_to(left_side_at(90.0), Grip::Side(hit::Side::Left));
+        s.move_to(left_side_at(100.0), Grip::Side(hit::Side::Left));
+        assert!(!s.finish_move());
+        assert!(s.undo());
+        assert_eq!(xs(&s), vec![0.0, 100.0]);
+    }
+
+    #[test]
+    fn a_cancelled_move_puts_the_annotation_back_and_records_nothing() {
+        let mut s = editing_three();
+        s.start_move(point(101.0, 25.0));
+        s.move_to(left_side_at(90.0), Grip::Side(hit::Side::Left));
+        assert!(s.cancel_move());
+        assert!(s.moving().is_none());
+        assert_eq!(
+            s.annotations[1],
+            Annotation::test_rect(100.0, 0.0, 50.0, 50.0)
+        );
+        assert!(s.undo());
+        assert_eq!(xs(&s), vec![0.0, 100.0]);
+    }
+
+    #[test]
+    fn cancelling_with_no_move_in_progress_changes_nothing() {
+        let mut s = editing_three();
+        assert!(!s.cancel_move());
+        assert_eq!(xs(&s), vec![0.0, 100.0, 200.0]);
+    }
+
+    #[test]
+    fn a_right_click_during_a_move_is_ignored() {
+        let mut s = editing_three();
+        s.start_move(point(101.0, 25.0));
+        assert!(!s.remove_at(point(201.0, 25.0)));
+        assert_eq!(s.annotations.len(), 3);
+        assert!(s.moving().is_some());
+    }
+
+    #[test]
+    fn no_second_move_starts_during_a_move() {
+        let mut s = editing_three();
+        s.start_move(point(101.0, 25.0));
+        assert!(!s.start_move(point(201.0, 25.0)));
+        assert_eq!(s.moving().map(|m| m.index), Some(1));
+    }
+
+    #[test]
+    fn the_edit_mode_is_off_during_a_move() {
+        let mut s = editing_three();
+        s.start_move(point(101.0, 25.0));
+        assert!(!s.editing());
+        s.cancel_move();
+        assert!(s.editing());
+    }
+
+    #[test]
+    fn undo_during_a_move_puts_the_annotation_back_before_undoing() {
+        let mut s = editing_three();
+        s.start_move(point(101.0, 25.0));
+        s.move_to(left_side_at(90.0), Grip::Side(hit::Side::Left));
+        assert!(s.undo());
+        assert!(s.moving().is_none());
+        assert_eq!(
+            s.annotations,
+            vec![
+                Annotation::test_rect(0.0, 0.0, 50.0, 50.0),
+                Annotation::test_rect(100.0, 0.0, 50.0, 50.0),
+            ]
+        );
+    }
+
+    #[test]
+    fn leaving_the_session_ends_a_move() {
+        let mut s = editing_three();
+        s.start_move(point(101.0, 25.0));
+        s.set_session(false);
+        assert!(s.moving().is_none());
+        assert!(!s.finish_move());
+    }
+
+    #[test]
+    fn a_move_measures_to_guides_only_while_shift_is_held_in_any_mode() {
+        let mut s = session_with_three();
+        s.set_mode(Mode::ColorPicker);
+        s.hold_guides_only();
+        assert_eq!(s.measured_to(), MeasuredTo::EdgesAndGuides);
+        assert_eq!(s.move_measured_to(), MeasuredTo::GuidesOnly);
+        s.release_guides_only();
+        assert_eq!(s.move_measured_to(), MeasuredTo::EdgesAndGuides);
+    }
+
+    #[test]
+    fn a_line_rectangle_is_placeable() {
+        let line = Rect {
+            monitor: 0,
+            x: 10.0,
+            y: 10.0,
+            width: 200.0,
+            height: 0.0,
+        };
+        assert!(placeable(&line));
+    }
+
+    #[test]
+    fn a_point_rectangle_is_not_placeable() {
+        let point = Rect {
+            monitor: 0,
+            x: 10.0,
+            y: 10.0,
+            width: 0.5,
+            height: 0.5,
+        };
+        assert!(!placeable(&point));
+    }
+
+    #[test]
+    fn a_corner_dropped_on_the_opposite_corner_records_no_edit() {
+        let mut s = editing_three();
+        // The top-left corner of the rectangle at x = 100, dropped on its
+        // bottom-right corner at (150, 50).
+        assert!(s.start_move(point(101.0, 1.0)));
+        s.move_to(
+            Annotation::test_rect(150.0, 50.0, 0.0, 0.0),
+            Grip::Corner(hit::Corner::BottomRight),
+        );
+        assert!(!s.finish_move());
+        assert_eq!(
+            s.annotations[1],
+            Annotation::test_rect(100.0, 0.0, 50.0, 50.0)
+        );
+        assert_eq!(
+            s.feedback_message().as_deref(),
+            Some("Rectangle too small — put back")
+        );
+        assert!(s.undo());
+        assert_eq!(xs(&s), vec![0.0, 100.0], "the last edit is a placement");
+    }
+
+    #[test]
+    fn a_rectangle_moved_into_a_line_is_kept() {
+        let mut s = editing_three();
+        assert!(s.start_move(point(101.0, 25.0)));
+        s.move_to(
+            Annotation::test_rect(150.0, 0.0, 0.0, 50.0),
+            Grip::Side(hit::Side::Right),
+        );
+        assert!(s.finish_move());
+        assert_eq!(s.feedback_message(), None);
     }
 }
