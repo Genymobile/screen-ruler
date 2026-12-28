@@ -208,6 +208,28 @@ cat > "$CONTENTS_DIR/document.wflow" <<WFLOW
     <dict/>
     <key>workflowMetaData</key>
     <dict>
+        <key>applicationBundleIDsByPath</key>
+        <dict/>
+        <key>applicationPaths</key>
+        <array/>
+        <key>inputTypeIdentifier</key>
+        <string>com.apple.Automator.nothing</string>
+        <key>outputTypeIdentifier</key>
+        <string>com.apple.Automator.nothing</string>
+        <key>presentationMode</key>
+        <integer>11</integer>
+        <key>processesInput</key>
+        <false/>
+        <key>serviceInputTypeIdentifier</key>
+        <string>com.apple.Automator.nothing</string>
+        <key>serviceOutputTypeIdentifier</key>
+        <string>com.apple.Automator.nothing</string>
+        <key>serviceProcessesInput</key>
+        <false/>
+        <key>systemImageName</key>
+        <string>NSActionTemplate</string>
+        <key>useAutomaticInputType</key>
+        <false/>
         <key>workflowTypeIdentifier</key>
         <string>com.apple.Automator.servicesMenu</string>
     </dict>
